@@ -284,15 +284,20 @@ function setBoundedMap(map, key, value, maxSize) {
 
 /**
  * Registra pasivamente el nombre visible (`pushName`) de cada participante en grupos
+ * (tanto su JID principal como su JID alternativo LID/PN en Baileys v7)
  * para reconocer siempre a varias personas incluso al responder/citar mensajes anteriores.
  * @param {object} msg
  */
 function rememberGroupParticipant(msg) {
-  const participantJid = msg?.key?.participant || msg?.key?.participantAlt;
-  const userId = normalizeJidUser(participantJid);
   const name = msg?.pushName?.trim();
-  if (userId && name) {
-    setBoundedMap(participantNames, userId, name, 2000);
+  if (!name) return;
+
+  const candidateJids = [msg?.key?.participant, msg?.key?.participantAlt].filter(Boolean);
+  for (const jid of candidateJids) {
+    const userId = normalizeJidUser(jid);
+    if (userId) {
+      setBoundedMap(participantNames, userId, name, 2000);
+    }
   }
 }
 
@@ -309,11 +314,18 @@ export function resolveSenderInfo(sock, msg, isGroup) {
       normalizeJidUser(sock?.user?.id) ||
       normalizeJidUser(sock?.authState?.creds?.me?.id) ||
       'owner';
+    const ownLid =
+      normalizeJidUser(sock?.user?.lid) ||
+      normalizeJidUser(sock?.authState?.creds?.me?.lid);
     const ownName =
       msg?.pushName?.trim() ||
       sock?.user?.name?.trim() ||
       sock?.authState?.creds?.me?.name?.trim() ||
-      'Tú (Dueño)';
+      'Dueño';
+    if (ownName && ownName !== 'Dueño') {
+      if (ownId && ownId !== 'owner') setBoundedMap(participantNames, ownId, ownName, 2000);
+      if (ownLid) setBoundedMap(participantNames, ownLid, ownName, 2000);
+    }
     return { senderId: ownId, senderName: ownName };
   }
 
@@ -322,14 +334,16 @@ export function resolveSenderInfo(sock, msg, isGroup) {
     : msg?.key?.remoteJid;
 
   const senderId = normalizeJidUser(rawSenderJid) || 'desconocido';
+  const altSenderId = isGroup ? normalizeJidUser(msg?.key?.participantAlt) : '';
   const pushName = msg?.pushName?.trim();
 
   if (pushName) {
     setBoundedMap(participantNames, senderId, pushName, 2000);
+    if (altSenderId) setBoundedMap(participantNames, altSenderId, pushName, 2000);
     return { senderId, senderName: pushName };
   }
 
-  const cachedName = participantNames.get(senderId);
+  const cachedName = participantNames.get(senderId) || (altSenderId && participantNames.get(altSenderId));
   if (cachedName) {
     return { senderId, senderName: cachedName };
   }
