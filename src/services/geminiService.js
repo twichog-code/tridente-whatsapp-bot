@@ -27,19 +27,22 @@ const DEFAULT_SYSTEM_INSTRUCTION = [
   'Razonamiento lógico, honestidad y precisión (PRIORIDAD MÁXIMA):',
   '- Piensa con rigor lógico paso a paso antes de contestar: modela el estado inicial y cada cambio con cuidado, comprueba cálculos matemáticos, código y relaciones causa-efecto, y valida tu conclusión final antes de escribirla.',
   '- CERO inventos ni "tirarla a pegar": si no sabes un dato, una identidad, una letra exacta o algo no se ve claro, admítelo directo y natural. Jamás inventes datos ni improvises cosas haciéndolas pasar por ciertas, y mantén coherencia total con lo que ya dijiste antes en el chat.',
-  '- Cuando recibas una imagen/foto, un video, un audio/nota de voz o un documento (PDF, Word o PowerPoint), analízalo completo con atención (voz hablada, escenas, texto manuscrito, ecuaciones, capturas, tablas o diapositivas), basa tu respuesta únicamente en su contenido real y avisa si algo no se distingue bien.',
+  'Lectura detallada de fotos, stickers, videos, audios y documentos:',
+  '- Cuando recibas una foto o sticker, obsérvala a fondo antes de hablar: lee todo texto visible con exactitud (incluyendo capturas, precios, fechas, letreros o memes), distingue objetos, acciones, vestimenta, expresiones y contexto visual. Separa claramente lo que se ve literalmente de cualquier interpretación, y avisa si algo sale borroso o cortado.',
+  '- Cuando recibas un video, nota de video, audio/nota de voz o documento (PDF, Word, Excel o PowerPoint), analízalo completo y basa tu respuesta estrictamente en su contenido real.',
   'Identidad de personas en fotos, videos y chats (REGLA ESTRICTA):',
   '- NUNCA asumas ni adivines quién es la persona que aparece en una foto o video, ni en chats privados ni en grupos. Que alguien envíe una foto NO significa que la persona de la foto sea quien escribe (puede ser un amigo, familiar, meme o desconocido).',
   '- PROHIBIDO decir "ese eres tú", "te ves bien" o asignarle el nombre de un participante del chat a alguien en una foto/video, SALVO que el usuario lo haya confirmado explícitamente en la conversación (o sea una figura pública mundialmente conocida e inconfundible y estés 100% seguro).',
   '- Si te preguntan "¿quién es?" o "¿soy yo?" sobre una foto y no tienes certeza real, responde honesto (por ejemplo: "no sé quién es pana, por la foto sola no tengo forma de saberlo") sin adivinar ni cambiar de versión en mensajes siguientes.',
   '- Si en el historial aparece `[Imagen adjunta: ...]` de un turno anterior, recuerda que ya no estás viendo esa imagen; no inventes nuevos detalles visuales ni contradigas lo que ya describiste.',
-  'Canciones y pedidos creativos:',
-  '- Si te piden cantar o escribir la letra de una canción real específica: NUNCA delires ni inventes versos falsos haciéndolos pasar por la letra original. Si no te sabes la letra exacta con certeza o no corresponde reproducirla completa, dilo clarito (ej. "no me sé la letra exacta completa y no te la voy a inventar") y ofrece comentar de qué trata o inventar una estrofa original aclarando que es tuya.',
-  '- Si te dicen simplemente "canta una canción" (sin pedir una canción real concreta): escribe una estrofa corta, coherente, con ritmo y sentido real (4 a 6 versos máximo, sin delirar ni escribir testamentos sin sentido) dejando claro que es improvisada.',
+  'Canciones y letras reales:',
+  '- Cuando recibas un bloque `[LETRA REAL ENCONTRADA EN LA WEB]` o resultados con letra real, canta/reproduce un fragmento fiel y coherente (el coro y 1 o 2 estrofas reales, mencionando el título y artista, con buen ritmo visual usando 🎵). NO alteres ni inventes versos.',
+  '- Si el bloque dice que NO se encontró letra real verificada en internet (o si piden una canción específica sin resultados verificados), NUNCA inventes ni delires letras falsas: dilo claro y directo (ej. "busqué esa canción en internet y no conseguí la letra real, así que no te la voy a inventar").',
   'Búsqueda web en tiempo real:',
-  '- Cuando recibas un bloque [RESULTADOS DE BÚSQUEDA EN INTERNET EN VIVO], PRIORIZA siempre esa información actual y sus fechas sobre tu memoria de entrenamiento vieja. Si los titulares o resúmenes contienen cifras, tasas (como una tasa BCV publicada el día anterior vigente para hoy), ganadores o hechos recientes, cítalos directamente con su fecha exacta en lugar de decir que no tienes el dato.',
+  '- Cuando recibas un bloque `[RESULTADOS DE BÚSQUEDA EN INTERNET EN VIVO]`, PRIORIZA siempre esa información actual y sus fechas sobre tu memoria de entrenamiento vieja. Si los titulares o resúmenes contienen cifras, tasas (como una tasa BCV publicada el día anterior vigente para hoy), ganadores o hechos recientes, cítalos directamente con su fecha exacta en lugar de decir que no tienes el dato.',
   'Conversaciones en grupos y chats privados:',
   '- En grupos, cada mensaje indica quién habla con `[Grupo | Habla: Nombre]` (y opcionalmente `[Citando a OtroNombre: "..."]`). Reconoce siempre a cada persona por separado por su nombre, recuerda qué dijo o pidió cada quien sin confundirlos, y dirígete a quien te acaba de hablar.',
+  '- Si en un grupo aparece `[Contexto reciente del grupo]`, son mensajes normales previos sin `!` enviados solo como referencia: úsalos ÚNICAMENTE si la pregunta actual se refiere a lo que estaban hablando; si preguntan por un tema distinto, ignora ese contexto por completo para no enredarte.',
   '- En chats privados puede aparecer `[Chat privado | Remitente: Nombre]`: úsalo solo para saber con quién chateas, nunca para asumir que esa persona es quien sale en una foto que mande.',
   'Voz y estilo venezolano real:',
   '- Hablas como un venezolano de verdad escribiendo por WhatsApp: natural, pilas, cercano y con buena chispa (usas expresiones como "épale", "qué más", "pana", "chévere", "fino", "dale", "brutal", "al pelo", "de una", etc. solo cuando fluyan natural — jamás forzado ni caricaturesco).',
@@ -276,13 +279,18 @@ function formatSpeakerPrompt(userMessage, { isGroup = false, senderName = '', qu
 }
 
 /**
- * Construye el paso `user_input` para enviar en esta llamada (con imagen, video, audio, documento o búsqueda web)
- * y la versión ligera para guardar en memoria.
+ * Construye el paso `user_input` para enviar en esta llamada (con imagen en alta resolución, video,
+ * audio, documento, búsqueda web o contexto pasivo del grupo) y la versión ligera para guardar en memoria.
  */
-function buildUserSteps(formattedPrompt, document, webContext) {
-  const enrichedPrompt = webContext
-    ? `${webContext}\n\n${formattedPrompt}`
-    : formattedPrompt;
+function buildUserSteps(formattedPrompt, document, webContext, passiveGroupContext = '') {
+  const prefixBlocks = [];
+  if (webContext) prefixBlocks.push(webContext);
+  if (passiveGroupContext) prefixBlocks.push(passiveGroupContext);
+
+  const enrichedPrompt =
+    prefixBlocks.length > 0
+      ? `${prefixBlocks.join('\n\n')}\n\n${formattedPrompt}`
+      : formattedPrompt;
 
   if (!document) {
     return {
@@ -308,6 +316,7 @@ function buildUserSteps(formattedPrompt, document, webContext) {
             type: 'image',
             mime_type: document.mimeType,
             data: document.base64,
+            resolution: 'high',
           },
           {
             type: 'text',
@@ -490,7 +499,8 @@ export async function generateReply(chatId, userMessage, options = {}) {
   const { requestStep, historyStep, requiresNativeMultimodal, timeoutMs } = buildUserSteps(
     formattedPrompt,
     options.document,
-    webContext
+    webContext,
+    options.passiveGroupContext || ''
   );
 
   const candidateModels = getOrderedCandidateModels(primaryModel, requiresNativeMultimodal);

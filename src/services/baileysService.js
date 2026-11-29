@@ -18,6 +18,8 @@ import {
   generateReply,
 } from './geminiService.js';
 import {
+  convertStickerToImage,
+  createMemeStickerFromImage,
   createStickerFromImage,
   createStickerFromText,
 } from './stickerService.js';
@@ -28,8 +30,14 @@ const INITIAL_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const COMMAND_PREFIX = '!';
 const STICKER_CMD_REGEX = /^(sticker|s)(?:\s+([\s\S]+))?$/i;
+const HELP_CMD_REGEX = /^(ayuda|help|menu|menú|comandos)$/i;
+const TO_PHOTO_CMD_REGEX = /^(foto|img|imagen)$/i;
 const MIN_USER_INTERVAL_MS = 3000;
 const MAX_REPLIES_PER_MINUTE = 15;
+const MAX_WA_MESSAGE_CHARS = 3500;
+const MAX_PASSIVE_GROUP_MESSAGES = 8;
+const PASSIVE_GROUP_TTL_MS = 15 * 60 * 1000; // 15 min para no mezclar charlas viejas con temas nuevos
+const MAX_GROUPS_TRACKED = 100;
 
 let activeSocket = null;
 let reconnectTimer = null;
@@ -44,6 +52,10 @@ const lastReplyBySender = new Map();
 const recentGlobalReplyTimestamps = [];
 // Caché pasivo de nombres visibles de participantes en grupos: Map<participantUser, pushName>
 const participantNames = new Map();
+// Buffer pasivo acotado de los últimos mensajes normales por grupo (solo RAM, expira en 15 min)
+const groupPassiveBuffer = new Map();
+// Cola secuencial por chat para evitar choques de historial cuando 2 personas escriben `!` a la vez
+const chatExecutionQueues = new Map();
 
 /**
  * Logger mínimo compatible con ILogger de Baileys v7:
@@ -214,6 +226,15 @@ function pickMediaMetadata(unwrappedContent) {
       mimetype: aud.mimetype || 'audio/ogg; codecs=opus',
       fileName: isVoiceNote ? 'nota_de_voz.ogg' : `audio.${ext}`,
       fileLength: Number(aud.fileLength || 0),
+    };
+  }
+  if (unwrappedContent?.stickerMessage) {
+    const st = unwrappedContent.stickerMessage;
+    return {
+      mediaKind: 'sticker',
+      mimetype: st.mimetype || 'image/webp',
+      fileName: st.isAnimated ? 'sticker_animado.webp' : 'sticker.webp',
+      fileLength: Number(st.fileLength || 0),
     };
   }
   return null;
@@ -464,12 +485,166 @@ function isEchoOfBotReply(msg, remoteJid, rawText) {
 }
 
 /**
- * Envía una respuesta de texto y guarda su huella/ID antes y después para evitar cualquier bucle.
+ * Limpia sintaxis Markdown que WhatsApp no soporta (`**negrita**`, `### Títulos`)
+ * preservando intactos los bloques de código con triple backtick.
+ * @param {string} rawText
+ * @returns {string}
+ */
+export function formatForWhatsApp(rawText) {
+  const text = String(rawText || '');
+  if (!text) return '';
+
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part; // Bloque de código: no tocar
+      return part
+        .replace(/^#{1,6}\s+(.+)$/gm, '*$1*')
+        .replace(/\*\*([^*\n]+?)\*\*/g, '*$1*')
+        .replace(/__([^_\n]+?)__/g, '_$1_')
+        .replace(/\n{3,}/g, '\n\n');
+    })
+    .join('')
+    .trim();
+}
+
+/**
+ * Divide mensajes muy largos (>3500 caracteres) por saltos de párrafo/línea para que WhatsApp
+ * no los trunque ni los corte a mitad de palabra.
+ * @param {string} text
+ * @param {number} [maxChars]
+ * @returns {string[]}
+ */
+export function splitWhatsAppMessage(text, maxChars = MAX_WA_MESSAGE_CHARS) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  if (clean.length <= maxChars) return [clean];
+
+  const chunks = [];
+  let remaining = clean;
+
+  while (remaining.length > maxChars) {
+    let splitAt = remaining.lastIndexOf('\n\n', maxChars);
+    if (splitAt < maxChars * 0.4) {
+      splitAt = remaining.lastIndexOf('\n', maxChars);
+    }
+    if (splitAt < maxChars * 0.4) {
+      splitAt = remaining.lastIndexOf(' ', maxChars);
+    }
+    if (splitAt <= 0) {
+      splitAt = maxChars;
+    }
+
+    chunks.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+
+  if (remaining) {
+    chunks.push(remaining);
+  }
+  return chunks.filter(Boolean);
+}
+
+/**
+ * Registra un mensaje normal (sin `!`) en el buffer pasivo reciente del grupo (máx 8, expira en 15 min).
+ */
+export function recordGroupContext(groupJid, senderName, text) {
+  if (!groupJid || !senderName || !text) return;
+  const clean = String(text).replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!clean) return;
+
+  const now = Date.now();
+  const prev = (groupPassiveBuffer.get(groupJid) || []).filter(
+    (entry) => now - entry.ts <= PASSIVE_GROUP_TTL_MS
+  );
+  prev.push({ senderName, text: clean, ts: now });
+  const trimmed = prev.slice(-MAX_PASSIVE_GROUP_MESSAGES);
+  setBoundedMap(groupPassiveBuffer, groupJid, trimmed, MAX_GROUPS_TRACKED);
+}
+
+/**
+ * Construye el bloque de referencia pasiva reciente del grupo (solo mensajes de los últimos 15 min).
+ * @param {string} groupJid
+ * @returns {string}
+ */
+export function getRecentGroupContext(groupJid) {
+  const now = Date.now();
+  const entries = (groupPassiveBuffer.get(groupJid) || []).filter(
+    (entry) => now - entry.ts <= PASSIVE_GROUP_TTL_MS
+  );
+
+  if (entries.length === 0) {
+    groupPassiveBuffer.delete(groupJid);
+    return '';
+  }
+
+  const lines = entries.map((e) => {
+    const secs = Math.max(1, Math.round((now - e.ts) / 1000));
+    const ago = secs < 60 ? `hace ${secs}s` : `hace ${Math.round(secs / 60)}m`;
+    return `- ${e.senderName} (${ago}): "${e.text}"`;
+  });
+
+  return (
+    '[Contexto reciente del grupo (mensajes normales previos sin `!`, SOLO referencia por si la pregunta actual alude a esto; si preguntan por otro tema, ignóralo):\n' +
+    `${lines.join('\n')}]`
+  );
+}
+
+/**
+ * Borra el buffer pasivo de un grupo (usado en `!reset`).
+ * @param {string} groupJid
+ */
+export function clearGroupContext(groupJid) {
+  groupPassiveBuffer.delete(groupJid);
+}
+
+/**
+ * Serializa tareas por chat para que dos `!` simultáneos en el mismo grupo no se pisen la memoria.
+ * @param {string} chatJid
+ * @param {() => Promise<void>} task
+ */
+function enqueueForChat(chatJid, task) {
+  const prev = chatExecutionQueues.get(chatJid) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(task)
+    .finally(() => {
+      if (chatExecutionQueues.get(chatJid) === next) {
+        chatExecutionQueues.delete(chatJid);
+      }
+    });
+  chatExecutionQueues.set(chatJid, next);
+  return next;
+}
+
+/**
+ * Envía una respuesta de texto formateada para WhatsApp (dividiéndola si excede 3500 caracteres)
+ * y guarda su huella/ID antes y después para evitar cualquier bucle.
  */
 async function sendBotReply(sock, remoteJid, text, quotedMsg = undefined) {
-  registerBotReplySignature(remoteJid, text);
+  const formatted = formatForWhatsApp(text);
+  const chunks = splitWhatsAppMessage(formatted);
+  let lastSent = null;
+
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    registerBotReplySignature(remoteJid, chunk);
+    const options = i === 0 && quotedMsg ? { quoted: quotedMsg } : undefined;
+    lastSent = await sock.sendMessage(remoteJid, { text: chunk }, options);
+    trackSentMessage(lastSent);
+  }
+
+  return lastSent;
+}
+
+/**
+ * Envía una imagen PNG/JPG (ej. resultado de `!foto` sobre un sticker) y registra su ID.
+ */
+async function sendBotImage(sock, remoteJid, imageBuffer, caption = '', quotedMsg = undefined) {
+  if (caption) registerBotReplySignature(remoteJid, caption);
   const options = quotedMsg ? { quoted: quotedMsg } : undefined;
-  const sent = await sock.sendMessage(remoteJid, { text }, options);
+  const payload = caption ? { image: imageBuffer, caption } : { image: imageBuffer };
+  const sent = await sock.sendMessage(remoteJid, payload, options);
   trackSentMessage(sent);
   return sent;
 }
@@ -518,14 +693,28 @@ function checkRateLimit(remoteJid, senderId) {
   return true;
 }
 
+const HELP_MESSAGE = [
+  '*Tridente — Comandos y funciones*',
+  'Actívame siempre empezando con `!`:',
+  '',
+  '• `!pregunta` — Chat inteligente, lógica y búsqueda en vivo (BCV, noticias, finanzas globales).',
+  '• `!canta <canción>` — Busca la letra real en internet y la canta sin inventar.',
+  '• `!sticker` o `!s` — Sobre una *foto* crea sticker; con `!sticker arriba | abajo` hace sticker meme; con `!sticker texto 😂` hace sticker con emojis HD.',
+  '• `!foto` o `!img` — Respondiendo a un *sticker*, lo convierte a imagen PNG.',
+  '• *Multimedia y archivos:* envía o cita *fotos, stickers, videos, notas de video, notas de voz/audios, PDF, Word (.docx), Excel (.xlsx) o PowerPoint (.pptx)* con `!tu pregunta`.',
+  '• `!reset` — Borra la memoria de este chat.',
+  '• `!ayuda` — Muestra este menú.',
+].join('\n');
+
 /**
- * Procesa el comando `!sticker` / `!s` (a partir de una foto directa/citada o de texto).
+ * Procesa el comando `!sticker` / `!s` (foto limpia, foto estilo meme `arriba | abajo`, o texto/emojis).
  */
 async function handleStickerCommand(sock, { remoteJid, stickerText, docSource, quotedTarget }) {
-  // Caso 1: Foto adjunta o citada (o imagen enviada como documento) -> convertir a sticker WebP 512x512
+  // Caso 1: Foto adjunta o citada (o imagen/sticker) -> convertir a sticker WebP 512x512 (o meme si trae texto)
   if (docSource) {
     const isImage =
       docSource.docMsg.mediaKind === 'image' ||
+      docSource.docMsg.mediaKind === 'sticker' ||
       String(docSource.docMsg.mimetype || '').toLowerCase().startsWith('image/');
 
     if (!isImage) {
@@ -558,13 +747,17 @@ async function handleStickerCommand(sock, { remoteJid, stickerText, docSource, q
       }
     );
 
-    const webpBuffer = await createStickerFromImage(buffer);
+    const webpBuffer = stickerText
+      ? await createMemeStickerFromImage(buffer, stickerText)
+      : await createStickerFromImage(buffer);
     await sendBotSticker(sock, remoteJid, webpBuffer, quotedTarget);
-    console.log(`[WhatsApp] Sticker de imagen enviado a ${maskJid(remoteJid)}.`);
+    console.log(
+      `[WhatsApp] Sticker ${stickerText ? 'meme' : 'de imagen'} enviado a ${maskJid(remoteJid)}.`
+    );
     return;
   }
 
-  // Caso 2: Texto -> generar sticker tipográfico 512x512
+  // Caso 2: Texto y/o emojis -> generar sticker 512x512 con emojis HD
   if (stickerText) {
     const webpBuffer = await createStickerFromText(stickerText);
     await sendBotSticker(sock, remoteJid, webpBuffer, quotedTarget);
@@ -576,14 +769,44 @@ async function handleStickerCommand(sock, { remoteJid, stickerText, docSource, q
   await sendBotReply(
     sock,
     remoteJid,
-    'Para mandar un sticker:\n• Envía o responde a una *foto* con `!sticker` (o `!s`)\n• O escribe `!sticker tu frase` para hacerlo de texto.',
+    'Para mandar un sticker:\n• Envía o responde a una *foto* con `!sticker` (o `!s`)\n• Sobre una *foto* escribe `!sticker arriba | abajo` para hacerlo meme\n• O escribe `!sticker tu frase 😂` para hacerlo de texto/emojis.',
     quotedTarget
   );
 }
 
 /**
+ * Procesa el comando `!foto` / `!img` sobre un sticker citado para devolverlo como imagen PNG.
+ */
+async function handlePhotoFromStickerCommand(sock, { remoteJid, docSource, quotedTarget }) {
+  if (!docSource || docSource.docMsg.mediaKind !== 'sticker') {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Cita un *sticker* y escribe `!foto` (o `!img`) para pasártelo como imagen.',
+      quotedTarget
+    );
+    return;
+  }
+
+  const buffer = await downloadMediaMessage(
+    docSource.targetMsg,
+    'buffer',
+    {},
+    {
+      logger: baileysLogger,
+      reuploadRequest: sock.updateMediaMessage,
+    }
+  );
+
+  const pngBuffer = await convertStickerToImage(buffer);
+  await sendBotImage(sock, remoteJid, pngBuffer, '', quotedTarget);
+  console.log(`[WhatsApp] Sticker convertido a imagen enviado a ${maskJid(remoteJid)}.`);
+}
+
+/**
  * Procesa mensajes entrantes y responde ÚNICAMENTE cuando el texto (o caption del archivo)
- * empieza con `!`. Soporta multi-persona en grupos, stickers, videos, notas de video, audios, fotos y PDF/Word/PPTX.
+ * empieza con `!` (no se activa con `!` solo). En grupos memoriza nombres y últimos mensajes
+ * recientes en RAM de forma segura, y serializa cada chat para evitar choques de historial.
  * @param {object} sock
  * @param {object} msg
  */
@@ -604,7 +827,14 @@ async function handleIncomingMessage(sock, msg) {
   if (isEchoOfBotReply(msg, remoteJid, rawText)) return;
 
   const prompt = extractTriggeredPrompt(rawText);
-  if (!prompt) return;
+  if (!prompt) {
+    // Guardar mensaje normal (sin `!`) en el buffer pasivo reciente del grupo para dar contexto sin enredos
+    if (isGroup && !rawText.trim().startsWith(COMMAND_PREFIX)) {
+      const { senderName } = resolveSenderInfo(sock, msg, true);
+      recordGroupContext(remoteJid, senderName, rawText);
+    }
+    return;
+  }
 
   const { senderId, senderName } = resolveSenderInfo(sock, msg, isGroup);
   if (!checkRateLimit(remoteJid, senderId)) return;
@@ -612,6 +842,8 @@ async function handleIncomingMessage(sock, msg) {
   const quotedTarget = isGroup ? msg : undefined;
   const docSource = extractDocumentSource(msg);
   const stickerCmd = parseStickerCommand(prompt);
+  const isHelpCmd = HELP_CMD_REGEX.test(prompt);
+  const isToPhotoCmd = TO_PHOTO_CMD_REGEX.test(prompt);
 
   console.log(
     `[WhatsApp] Comando ! en ${maskJid(remoteJid)}` +
@@ -620,90 +852,111 @@ async function handleIncomingMessage(sock, msg) {
       `: "${prompt.slice(0, 80)}"`
   );
 
-  try {
-    if (prompt.toLowerCase() === 'reset') {
-      clearConversationHistory(remoteJid);
-      await sendBotReply(
-        sock,
-        remoteJid,
-        'Listo pana, borré la memoria de este chat. Arrancamos de cero.',
-        quotedTarget
-      );
-      return;
-    }
+  await enqueueForChat(remoteJid, async () => {
+    try {
+      if (isHelpCmd) {
+        await sendBotReply(sock, remoteJid, HELP_MESSAGE, quotedTarget);
+        return;
+      }
 
-    if (stickerCmd.isSticker) {
-      await handleStickerCommand(sock, {
-        remoteJid,
-        stickerText: stickerCmd.text,
-        docSource,
-        quotedTarget,
-      });
-      return;
-    }
-
-    await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
-
-    let preparedDocument = undefined;
-    if (docSource) {
-      const { fileName, mimetype, fileLength, mediaKind } = docSource.docMsg;
-      const maxBytes = mediaKind === 'video' ? MAX_VIDEO_BYTES : MAX_DOCUMENT_BYTES;
-
-      if (fileLength > maxBytes) {
-        const maxMb = Math.round(maxBytes / (1024 * 1024));
+      if (prompt.toLowerCase() === 'reset') {
+        clearConversationHistory(remoteJid);
+        clearGroupContext(remoteJid);
         await sendBotReply(
           sock,
           remoteJid,
-          `Pana, ese archivo "${fileName}" pasa de ${maxMb} MB. Mándamelo un poco más liviano o corto para poder leerlo.`,
+          'Listo pana, borré la memoria de este chat. Arrancamos de cero.',
           quotedTarget
         );
         return;
       }
 
-      const buffer = await downloadMediaMessage(
-        docSource.targetMsg,
-        'buffer',
-        {},
-        {
-          logger: baileysLogger,
-          reuploadRequest: sock.updateMediaMessage,
+      if (isToPhotoCmd) {
+        await handlePhotoFromStickerCommand(sock, {
+          remoteJid,
+          docSource,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (stickerCmd.isSticker) {
+        await handleStickerCommand(sock, {
+          remoteJid,
+          stickerText: stickerCmd.text,
+          docSource,
+          quotedTarget,
+        });
+        return;
+      }
+
+      await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+
+      let preparedDocument = undefined;
+      if (docSource) {
+        const { fileName, mimetype, fileLength, mediaKind } = docSource.docMsg;
+        const maxBytes = mediaKind === 'video' ? MAX_VIDEO_BYTES : MAX_DOCUMENT_BYTES;
+
+        if (fileLength > maxBytes) {
+          const maxMb = Math.round(maxBytes / (1024 * 1024));
+          await sendBotReply(
+            sock,
+            remoteJid,
+            `Pana, ese archivo "${fileName}" pasa de ${maxMb} MB. Mándamelo un poco más liviano o corto para poder leerlo.`,
+            quotedTarget
+          );
+          return;
         }
-      );
 
-      preparedDocument = await prepareDocumentForGemini(buffer, {
-        mimeType: mimetype,
-        fileName,
+        const buffer = await downloadMediaMessage(
+          docSource.targetMsg,
+          'buffer',
+          {},
+          {
+            logger: baileysLogger,
+            reuploadRequest: sock.updateMediaMessage,
+          }
+        );
+
+        preparedDocument = await prepareDocumentForGemini(buffer, {
+          mimeType: mimetype,
+          fileName,
+        });
+      }
+
+      const quotedContext = !docSource ? extractQuotedTextContext(msg) : '';
+      // Solo inyectar contexto pasivo del grupo en preguntas de texto sin archivo ni cita directa (evita distracciones/enredos)
+      const passiveGroupContext =
+        isGroup && !docSource && !quotedContext ? getRecentGroupContext(remoteJid) : '';
+
+      const reply = await generateReply(remoteJid, prompt, {
+        document: preparedDocument,
+        isGroup,
+        senderName,
+        quotedContext,
+        passiveGroupContext,
       });
+
+      await sendBotReply(sock, remoteJid, reply, quotedTarget);
+
+      console.log(`[WhatsApp] Respuesta enviada a ${maskJid(remoteJid)}.`);
+    } catch (error) {
+      if (error instanceof UnsupportedDocumentError) {
+        await sendBotReply(sock, remoteJid, error.message, quotedTarget).catch(() => {});
+        return;
+      }
+
+      console.error(`[WhatsApp] Error procesando mensaje en ${maskJid(remoteJid)}:`, error);
+      await sendBotReply(
+        sock,
+        remoteJid,
+        'Epa, me dio un fallo momentáneo procesando eso. Intenta de nuevo en unos segundos.',
+        quotedTarget
+      ).catch(() => {});
+    } finally {
+      await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
     }
-
-    const quotedContext = !docSource ? extractQuotedTextContext(msg) : '';
-
-    const reply = await generateReply(remoteJid, prompt, {
-      document: preparedDocument,
-      isGroup,
-      senderName,
-      quotedContext,
-    });
-
-    await sendBotReply(sock, remoteJid, reply, quotedTarget);
-
-    console.log(`[WhatsApp] Respuesta enviada a ${maskJid(remoteJid)}.`);
-  } catch (error) {
-    if (error instanceof UnsupportedDocumentError) {
-      await sendBotReply(sock, remoteJid, error.message, quotedTarget).catch(() => {});
-      return;
-    }
-
-    console.error(`[WhatsApp] Error procesando mensaje en ${maskJid(remoteJid)}:`, error);
-    await sendBotReply(
-      sock,
-      remoteJid,
-      'Epa, me dio un fallo momentáneo procesando eso. Intenta de nuevo en unos segundos.',
-      quotedTarget
-    ).catch(() => {});
-  } finally {
-    await sock.sendPresenceUpdate('paused', remoteJid).catch(() => {});
-  }
+  });
 }
 
 /**

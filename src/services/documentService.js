@@ -1,5 +1,6 @@
 import AdmZip from 'adm-zip';
 import mammoth from 'mammoth';
+import sharp from 'sharp';
 
 export const MAX_DOCUMENT_BYTES = 15 * 1024 * 1024; // 15 MB para documentos e imágenes
 export const MAX_VIDEO_BYTES = 18 * 1024 * 1024; // 18 MB para videos (límite seguro inline + RAM)
@@ -8,8 +9,10 @@ const MAX_EXTRACTED_CHARS = 120_000;
 const MIME_PDF = 'application/pdf';
 const MIME_DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
 const MIME_PPTX = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const MIME_DOC_LEGACY = 'application/msword';
 const MIME_PPT_LEGACY = 'application/vnd.ms-powerpoint';
+const MIME_XLS_LEGACY = 'application/vnd.ms-excel';
 
 /**
  * Error controlado para documentos no soportados o demasiado grandes.
@@ -22,19 +25,25 @@ export class UnsupportedDocumentError extends Error {
 }
 
 /**
- * Decodifica entidades XML comunes presentes en archivos .pptx.
+ * Decodifica entidades XML comunes presentes en archivos .pptx y .xlsx de forma segura.
  * @param {string} text
  * @returns {string}
  */
 function decodeXmlEntities(text) {
-  return text
+  return String(text || '')
     .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_m, code) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)));
+    .replace(/&#(\d+);/g, (_m, code) => {
+      const cp = Number(code);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const cp = parseInt(hex, 16);
+      return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    });
 }
 
 /**
@@ -109,6 +118,136 @@ export function extractPptxText(buffer) {
 }
 
 /**
+ * Convierte letras de columna de Excel (ej. "A" -> 0, "AA" -> 26) en índice numérico.
+ * @param {string} letters
+ * @returns {number}
+ */
+function excelColToIndex(letters) {
+  let idx = 0;
+  for (let i = 0; i < letters.length; i++) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return Math.max(0, idx - 1);
+}
+
+/**
+ * Extrae las hojas y filas de un archivo Excel (.xlsx) usando adm-zip (sin dependencias pesadas).
+ * @param {Buffer} buffer
+ * @returns {string}
+ */
+export function extractXlsxText(buffer) {
+  const zip = new AdmZip(buffer);
+  const entryMap = new Map(zip.getEntries().map((e) => [e.entryName.toLowerCase(), e]));
+
+  // 1. Leer tabla de cadenas compartidas (sharedStrings.xml) si existe
+  const sharedStrings = [];
+  const ssEntry = entryMap.get('xl/sharedstrings.xml');
+  if (ssEntry) {
+    const ssXml = ssEntry.getData().toString('utf8');
+    const siMatches = ssXml.match(/<si\b[^>]*>[\s\S]*?<\/si>/g) || [];
+    for (const si of siMatches) {
+      const tMatches = si.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+      const text = tMatches
+        .map((t) => decodeXmlEntities(t.replace(/<\/?t\b[^>]*>/g, '')))
+        .join('');
+      sharedStrings.push(text);
+    }
+  }
+
+  // 2. Resolver nombres reales de hojas vía workbook.xml + workbook.xml.rels
+  const sheetTargets = [];
+  const wbEntry = entryMap.get('xl/workbook.xml');
+  const relsEntry = entryMap.get('xl/_rels/workbook.xml.rels');
+  if (wbEntry && relsEntry) {
+    const relMap = new Map();
+    const relsXml = relsEntry.getData().toString('utf8');
+    for (const m of relsXml.matchAll(/<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"/gi)) {
+      relMap.set(m[1], m[2].replace(/^\/+/, '').replace(/^xl\//i, ''));
+    }
+    const wbXml = wbEntry.getData().toString('utf8');
+    for (const m of wbXml.matchAll(/<sheet\b[^>]*name="([^"]+)"[^>]*r:id="([^"]+)"/gi)) {
+      const name = decodeXmlEntities(m[1]);
+      const target = relMap.get(m[2]);
+      if (target) {
+        const entry = entryMap.get(`xl/${target.toLowerCase()}`);
+        if (entry) sheetTargets.push({ name, entry });
+      }
+    }
+  }
+
+  // Fallback por orden numérico si faltan relaciones
+  if (sheetTargets.length === 0) {
+    const fallbackSheets = zip
+      .getEntries()
+      .map((entry) => {
+        const match = entry.entryName.match(/^xl\/worksheets\/sheet(\d+)\.xml$/i);
+        return match ? { num: Number(match[1]), name: `Hoja ${match[1]}`, entry } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.num - b.num);
+    sheetTargets.push(...fallbackSheets);
+  }
+
+  if (sheetTargets.length === 0) {
+    throw new UnsupportedDocumentError('No encontré hojas legibles dentro de ese archivo Excel.');
+  }
+
+  const sections = [];
+  for (const { name, entry } of sheetTargets) {
+    const xml = entry.getData().toString('utf8');
+    const rowMatches = xml.match(/<row\b[^>]*>[\s\S]*?<\/row>/g) || [];
+    const tableLines = [];
+
+    for (const rowXml of rowMatches) {
+      const cells = [];
+      const cellMatches = rowXml.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/g);
+      let nextCol = 0;
+
+      for (const cm of cellMatches) {
+        const attrs = cm[1] || '';
+        const body = cm[2] || '';
+        const refMatch = attrs.match(/\br="([A-Z]+)\d+"/i);
+        const colIdx = refMatch ? excelColToIndex(refMatch[1].toUpperCase()) : nextCol;
+        const typeMatch = attrs.match(/\bt="([^"]+)"/i);
+        const cellType = typeMatch ? typeMatch[1] : '';
+
+        let val = '';
+        if (cellType === 's') {
+          const vMatch = body.match(/<v[^>]*>([\s\S]*?)<\/v>/);
+          const idx = vMatch ? Number(vMatch[1].trim()) : -1;
+          val = sharedStrings[idx] ?? '';
+        } else if (cellType === 'inlineStr') {
+          const tMatches = body.match(/<t\b[^>]*>([\s\S]*?)<\/t>/g) || [];
+          val = tMatches.map((t) => decodeXmlEntities(t.replace(/<\/?t\b[^>]*>/g, ''))).join('');
+        } else {
+          const vMatch = body.match(/<v[^>]*>([\s\S]*?)<\/v>/);
+          val = vMatch ? decodeXmlEntities(vMatch[1].trim()) : '';
+          if (cellType === 'b') val = val === '1' ? 'TRUE' : 'FALSE';
+        }
+
+        while (cells.length < colIdx) cells.push('');
+        cells[colIdx] = String(val).replace(/\s+/g, ' ').trim();
+        nextCol = colIdx + 1;
+      }
+
+      if (cells.some((c) => c !== '')) {
+        tableLines.push(cells.join(' | '));
+      }
+      if (tableLines.length >= 600) {
+        tableLines.push('... [filas adicionales omitidas por extensión]');
+        break;
+      }
+    }
+
+    sections.push(
+      `--- Hoja: ${name} ---\n${tableLines.length > 0 ? tableLines.join('\n') : '(Hoja vacía)'}`
+    );
+  }
+
+  return sections.join('\n\n').trim();
+}
+
+/**
  * Extrae el texto plano de un documento Word (.docx) usando mammoth.
  * @param {Buffer} buffer
  * @returns {Promise<string>}
@@ -122,7 +261,7 @@ export async function extractDocxText(buffer) {
  * Determina el tipo lógico del archivo adjunto a partir del MIME type y la extensión.
  * @param {string} [mimeType]
  * @param {string} [fileName]
- * @returns {'image' | 'video' | 'audio' | 'pdf' | 'docx' | 'pptx' | 'text' | 'legacy_office' | 'unsupported'}
+ * @returns {'image' | 'video' | 'audio' | 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'text' | 'legacy_office' | 'unsupported'}
  */
 export function detectDocumentKind(mimeType = '', fileName = '') {
   const mime = String(mimeType || '').toLowerCase().split(';')[0].trim();
@@ -149,7 +288,15 @@ export function detectDocumentKind(mimeType = '', fileName = '') {
   if (mime === MIME_PDF || ext === 'pdf') return 'pdf';
   if (mime === MIME_DOCX || ext === 'docx') return 'docx';
   if (mime === MIME_PPTX || ext === 'pptx') return 'pptx';
-  if (mime === MIME_DOC_LEGACY || mime === MIME_PPT_LEGACY || ext === 'doc' || ext === 'ppt') {
+  if (mime === MIME_XLSX || ext === 'xlsx') return 'xlsx';
+  if (
+    mime === MIME_DOC_LEGACY ||
+    mime === MIME_PPT_LEGACY ||
+    mime === MIME_XLS_LEGACY ||
+    ext === 'doc' ||
+    ext === 'ppt' ||
+    ext === 'xls'
+  ) {
     return 'legacy_office';
   }
   if (
@@ -176,6 +323,39 @@ function resolveImageMimeType(mimeType = '', fileName = '') {
   if (ext === 'webp') return 'image/webp';
   if (ext === 'gif') return 'image/gif';
   return 'image/jpeg';
+}
+
+/**
+ * Normaliza orientación EXIF de fotos rotadas y convierte stickers WebP (incluidos animados)
+ * en un frame PNG limpio para que Gemini lea los detalles con máxima nitidez.
+ */
+async function normalizeImageForVision(buffer, mimeType, fileName) {
+  const resolvedMime = resolveImageMimeType(mimeType, fileName);
+  try {
+    const meta = await sharp(buffer).metadata();
+    const needsRotation = Boolean(meta.orientation && meta.orientation > 1);
+    const isAnimated = Boolean(meta.pages && meta.pages > 1);
+    const isStickerWebp = resolvedMime === 'image/webp' && (isAnimated || fileName.includes('sticker'));
+
+    if (isStickerWebp || isAnimated) {
+      const pngBuffer = await sharp(buffer, { page: 0 })
+        .rotate()
+        .png()
+        .toBuffer();
+      return { buffer: pngBuffer, mimeType: 'image/png' };
+    }
+
+    if (needsRotation) {
+      const rotated = await sharp(buffer)
+        .rotate()
+        .jpeg({ quality: 92 })
+        .toBuffer();
+      return { buffer: rotated, mimeType: 'image/jpeg' };
+    }
+  } catch {
+    // Si sharp no puede inspeccionar el formato, enviar el buffer original intacto
+  }
+  return { buffer, mimeType: resolvedMime };
 }
 
 /**
@@ -235,24 +415,7 @@ function resolveAudioMimeType(mimeType = '', fileName = '') {
 }
 
 /**
- * Prepara un archivo, imagen, video o audio descargado de WhatsApp para enviarlo a Gemini:
- * - Imagen (JPG/PNG/WEBP/GIF) -> visión multimodal nativa
- * - Video (MP4/MOV/WEBM/3GPP) -> análisis multimodal nativo (video + audio)
- * - Audio / Nota de voz (OGG/OPUS/MP3/WAV/M4A/AAC/FLAC) -> escucha/transcripción nativa
- * - PDF -> envío multimodal nativo (lee texto, tablas e imágenes/gráficos)
- * - Word (.docx) -> extracción limpia de texto con mammoth
- * - PowerPoint (.pptx) -> extracción de diapositivas y notas en orden con adm-zip
- * - Texto plano (.txt/.csv/.md/.json) -> lectura UTF-8 directa
- *
- * @param {Buffer} buffer
- * @param {{ mimeType?: string, fileName?: string }} metadata
- * @returns {Promise<
- *   | { kind: 'native_image', mimeType: string, base64: string, fileName: string }
- *   | { kind: 'native_video', mimeType: string, base64: string, fileName: string }
- *   | { kind: 'native_audio', mimeType: string, base64: string, fileName: string }
- *   | { kind: 'native_document', mimeType: string, base64: string, fileName: string }
- *   | { kind: 'extracted_text', format: string, text: string, fileName: string, truncated: boolean }
- * >}
+ * Prepara un archivo, imagen, sticker, video o audio descargado de WhatsApp para enviarlo a Gemini.
  */
 export async function prepareDocumentForGemini(buffer, { mimeType = '', fileName = 'archivo' } = {}) {
   if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
@@ -270,10 +433,11 @@ export async function prepareDocumentForGemini(buffer, { mimeType = '', fileName
   }
 
   if (kind === 'image') {
+    const normalized = await normalizeImageForVision(buffer, mimeType, fileName);
     return {
       kind: 'native_image',
-      mimeType: resolveImageMimeType(mimeType, fileName),
-      base64: buffer.toString('base64'),
+      mimeType: normalized.mimeType,
+      base64: normalized.buffer.toString('base64'),
       fileName,
     };
   }
@@ -339,6 +503,23 @@ export async function prepareDocumentForGemini(buffer, { mimeType = '', fileName
     };
   }
 
+  if (kind === 'xlsx') {
+    const rawText = extractXlsxText(buffer);
+    if (!rawText) {
+      throw new UnsupportedDocumentError(
+        `La hoja de cálculo "${fileName}" no tiene datos legibles.`
+      );
+    }
+    const truncated = rawText.length > MAX_EXTRACTED_CHARS;
+    return {
+      kind: 'extracted_text',
+      format: 'Excel (.xlsx)',
+      text: truncated ? rawText.slice(0, MAX_EXTRACTED_CHARS) : rawText,
+      fileName,
+      truncated,
+    };
+  }
+
   if (kind === 'text') {
     const rawText = buffer.toString('utf8').trim();
     if (!rawText) {
@@ -356,11 +537,11 @@ export async function prepareDocumentForGemini(buffer, { mimeType = '', fileName
 
   if (kind === 'legacy_office') {
     throw new UnsupportedDocumentError(
-      `El formato antiguo de "${fileName}" (.doc / .ppt) no es compatible directamente. Guárdalo como .docx, .pptx o .pdf y reenvíamelo con !.`
+      `El formato antiguo de "${fileName}" (.doc / .ppt / .xls) no es compatible directamente. Guárdalo como .docx, .pptx, .xlsx o .pdf y reenvíamelo con !.`
     );
   }
 
   throw new UnsupportedDocumentError(
-    `Todavía no puedo leer el formato de "${fileName}". Soporto *fotos*, *videos*, *audios/notas de voz*, *PDF*, *Word (.docx)*, *PowerPoint (.pptx)* y texto (.txt/.csv/.md).`
+    `Todavía no puedo leer el formato de "${fileName}". Soporto *fotos*, *stickers*, *videos*, *audios/notas de voz*, *PDF*, *Word (.docx)*, *Excel (.xlsx)*, *PowerPoint (.pptx)* y texto (.txt/.csv/.md).`
   );
 }

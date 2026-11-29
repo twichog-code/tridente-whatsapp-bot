@@ -4,6 +4,12 @@ const WIKI_USER_AGENT =
 
 const EXPLICIT_SEARCH_REGEX = /^(busca|buscar|investiga|investigar|noticias|googlea)\b/i;
 
+const SONG_LYRICS_REQUEST_REGEX =
+  /(?<![\p{L}\p{N}])(canta|cántame|cantame|cántate|cantate|letra|letras|coro\s+de|estrofa\s+de|canción\s+de|cancion\s+de|tema\s+de)(?![\p{L}\p{N}])/iu;
+
+const GENERIC_SONG_ONLY_REGEX =
+  /^(por\s+favor\s+)?(canta|cántame|cantame|cántate|cantate)(\s+una)?(\s+canci[oó]n|\s+algo|\s+un\s+tema)?(\s+por\s+favor)?[?!.]*$/iu;
+
 const VENEZUELA_EXPLICIT_CURRENCY_REGEX =
   /(?<![\p{L}\p{N}])(bcv|paralelo|bolívares|bolivares|bolívar|bolivar|bs\.?|tasa\s+de\s+cambio|divisa|divisas)(?![\p{L}\p{N}])/iu;
 
@@ -86,6 +92,124 @@ export function getCurrentDateVenezuela() {
   }).format(new Date());
 }
 
+const DEFAULT_REAL_SONGS = [
+  'Caballo Viejo Simon Diaz',
+  'Lloraras Oscar D Leon',
+  'Me Rehuso Danny Ocean',
+  'Alma Llanera',
+  'Vivir Mi Vida Marc Anthony',
+  'De Musica Ligera Soda Stereo',
+];
+
+/**
+ * Determina si el usuario está pidiendo cantar o consultar la letra de una canción.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isSongLyricsRequest(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  return SONG_LYRICS_REQUEST_REGEX.test(text.trim());
+}
+
+/**
+ * Extrae el título/artista limpio para buscar una canción real en LRCLIB o Tavily.
+ * Si el usuario solo pidió "canta una canción" sin especificar cuál, elige un tema real conocido.
+ * @param {string} prompt
+ * @returns {{ query: string, isGeneric: boolean }}
+ */
+export function buildSongSearchQuery(prompt) {
+  const trimmed = String(prompt || '').trim();
+  if (GENERIC_SONG_ONLY_REGEX.test(trimmed)) {
+    const pick = DEFAULT_REAL_SONGS[Math.floor(Math.random() * DEFAULT_REAL_SONGS.length)];
+    return { query: pick, isGeneric: true };
+  }
+
+  const cleaned = trimmed
+    .replace(/[¿?¡!"]/g, ' ')
+    .replace(
+      /(?<![\p{L}\p{N}])(por\s+favor|canta|cántame|cantame|cántate|cantate|busca|buscar|dime|pásame|pasame|dame|la\s+letra\s+real|la\s+letra\s+completa|la\s+letra|letra\s+de|letra|letras|el\s+coro\s+de|coro\s+de|una\s+estrofa\s+de|estrofa\s+de|la\s+canción|la\s+cancion|una\s+canción|una\s+cancion|canción|cancion|un\s+tema|el\s+tema|tema|algo|completa|entera|real|original|en\s+internet|en\s+google)(?![\p{L}\p{N}])/giu,
+      ' '
+    )
+    .replace(/^\s*(de|del|la|el|un|una)\s+/iu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+
+  if (cleaned.length < 2) {
+    const pick = DEFAULT_REAL_SONGS[Math.floor(Math.random() * DEFAULT_REAL_SONGS.length)];
+    return { query: pick, isGeneric: true };
+  }
+
+  return { query: cleaned, isGeneric: false };
+}
+
+/**
+ * Busca la letra REAL verificada de una canción en LRCLIB (base abierta gratuita)
+ * y usa Tavily como respaldo si LRCLIB no la tiene.
+ * @param {string} prompt
+ * @returns {Promise<string>}
+ */
+async function fetchRealSongLyrics(prompt) {
+  const { query, isGeneric } = buildSongSearchQuery(prompt);
+
+  // Prioridad 1: LRCLIB (base de datos pública de letras reales completas)
+  try {
+    const url = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, {
+      headers: { 'User-Agent': WIKI_USER_AGENT },
+      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+    });
+
+    if (res.ok) {
+      const items = await res.json();
+      if (Array.isArray(items) && items.length > 0) {
+        // Elegir el primer resultado que tenga letra plana no instrumental
+        const best = items.find(
+          (item) =>
+            !item.instrumental &&
+            typeof item.plainLyrics === 'string' &&
+            item.plainLyrics.trim().length > 40
+        );
+
+        if (best) {
+          const title = best.trackName || query;
+          const artist = best.artistName || 'Artista desconocido';
+          const lyrics = best.plainLyrics.trim().slice(0, 2200);
+          return (
+            `[LETRA REAL ENCONTRADA EN LA WEB (LRCLIB) — Canción: "${title}" de ${artist}` +
+            `${isGeneric ? ' (elegida porque el usuario pidió cantar una canción sin especificar cuál)' : ''}]\n` +
+            `${lyrics}\n` +
+            '[FIN DE LETRA REAL]'
+          );
+        }
+      }
+    }
+  } catch (err) {
+    console.warn(`[WebSearch] Error consultando LRCLIB (${err.message}); probando respaldo web.`);
+  }
+
+  // Prioridad 2: Tavily buscando letra real en páginas web
+  if (process.env.TAVILY_API_KEY?.trim()) {
+    try {
+      const tavilyBlock = await fetchTavilySearch(`letra canción ${query}`);
+      if (tavilyBlock) {
+        return (
+          `[RESULTADOS DE BÚSQUEDA DE LETRA EN LA WEB (Tavily) — Canción: "${query}"]\n` +
+          `${tavilyBlock}\n` +
+          '[FIN DE RESULTADOS DE BÚSQUEDA]'
+        );
+      }
+    } catch (err) {
+      console.warn(`[WebSearch] Falló Tavily buscando letra (${err.message}).`);
+    }
+  }
+
+  return (
+    `[BÚSQUEDA DE LETRA EN LA WEB — Consulta: "${query}"]\n` +
+    'NO se encontró letra real verificada en internet para esta canción. NO inventes versos falsos; dile con honestidad al usuario que no la conseguiste.'
+  );
+}
+
 /**
  * Decide si una pregunta requiere búsqueda web en tiempo real.
  * @param {string} prompt
@@ -97,6 +221,7 @@ export function shouldSearchWeb(prompt) {
   if (text.length < 4) return false;
 
   if (EXPLICIT_SEARCH_REGEX.test(text)) return true;
+  if (isSongLyricsRequest(text)) return true;
   if (isVenezuelaCurrencyQuery(text)) return true;
   if (FINANCE_TOPIC_REGEX.test(text)) return true;
   if (FRESHNESS_QUERY_REGEX.test(text)) return true;
@@ -327,6 +452,10 @@ async function fetchWikipediaEs(query) {
  * @returns {Promise<string | null>}
  */
 export async function searchWebLive(prompt) {
+  if (isSongLyricsRequest(prompt)) {
+    return fetchRealSongLyrics(prompt);
+  }
+
   const isCurrencyQuery = isVenezuelaCurrencyQuery(prompt);
 
   if (isCurrencyQuery) {

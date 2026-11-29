@@ -465,6 +465,155 @@ async function createEmojiOnlySticker(emojis) {
 }
 
 /**
+ * Convierte un sticker WebP de WhatsApp en una imagen PNG nítida lista para descargar/enviar con `!foto`.
+ * @param {Buffer} stickerBuffer
+ * @returns {Promise<Buffer>}
+ */
+export async function convertStickerToImage(stickerBuffer) {
+  if (!Buffer.isBuffer(stickerBuffer) || stickerBuffer.length === 0) {
+    throw new Error('No se recibió un sticker válido para convertir a imagen.');
+  }
+
+  return sharp(stickerBuffer, { page: 0 })
+    .rotate()
+    .png({ compressionLevel: 6 })
+    .toBuffer();
+}
+
+/**
+ * Genera un bloque de texto con borde negro + emojis Twemoji a color para superponer en un meme.
+ * @param {string} rawCaption
+ * @param {number} maxHeight
+ * @returns {Promise<{ buffer: Buffer, width: number, height: number } | null>}
+ */
+async function renderCaptionOverlayBlock(rawCaption, maxHeight) {
+  const normalized = String(rawCaption || '').replace(/\s+/g, ' ').trim();
+  const cleanText = splitGraphemes(normalized).slice(0, 60).join('').trim();
+  if (!cleanText) return null;
+
+  const units = visualLength(cleanText);
+  const fontSize = units > 26 ? 40 : units > 14 ? 48 : 56;
+  const maxUnitsPerLine = units > 26 ? 18 : units > 14 ? 14 : 12;
+  const lines = wrapTextLines(cleanText, maxUnitsPerLine).slice(0, 2);
+
+  const renderedLines = [];
+  for (const line of lines) {
+    const composed = await renderComposedLine(line, fontSize);
+    if (composed) renderedLines.push(composed);
+  }
+  if (renderedLines.length === 0) return null;
+
+  const lineStepRatio = 0.84;
+  let blockHeight = 0;
+  const offsets = [];
+  for (let i = 0; i < renderedLines.length; i++) {
+    offsets.push(blockHeight);
+    blockHeight +=
+      i < renderedLines.length - 1
+        ? Math.round(renderedLines[i].height * lineStepRatio)
+        : renderedLines[i].height;
+  }
+
+  const blockWidth = Math.max(...renderedLines.map((l) => l.width));
+  let blockPng = await sharp({
+    create: {
+      width: Math.max(1, blockWidth),
+      height: Math.max(1, blockHeight),
+      channels: 4,
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    },
+  })
+    .composite(
+      renderedLines.map((l, i) => ({
+        input: l.buffer,
+        left: Math.round((blockWidth - l.width) / 2),
+        top: offsets[i],
+      }))
+    )
+    .png()
+    .toBuffer();
+
+  let finalW = blockWidth;
+  let finalH = blockHeight;
+  if (finalW > MAX_LINE_WIDTH || finalH > maxHeight) {
+    const scale = Math.min(MAX_LINE_WIDTH / finalW, maxHeight / finalH);
+    finalW = Math.max(1, Math.round(finalW * scale));
+    finalH = Math.max(1, Math.round(finalH * scale));
+    blockPng = await sharp(blockPng).resize(finalW, finalH).png().toBuffer();
+  }
+
+  return { buffer: blockPng, width: finalW, height: finalH };
+}
+
+/**
+ * Crea un sticker estilo meme (512x512 WebP <= 100 KB) combinando una foto con texto/emojis
+ * arriba y/o abajo (usa `|` para separar texto superior e inferior, ej. `arriba | abajo`).
+ *
+ * @param {Buffer} imageBuffer
+ * @param {string} captionText
+ * @returns {Promise<Buffer>}
+ */
+export async function createMemeStickerFromImage(imageBuffer, captionText) {
+  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+    throw new Error('No se recibió una imagen válida para crear el sticker.');
+  }
+
+  const raw = String(captionText || '').trim();
+  if (!raw) {
+    return createStickerFromImage(imageBuffer);
+  }
+
+  let topText = '';
+  let bottomText = '';
+  if (raw.includes('|')) {
+    const [topPart, ...rest] = raw.split('|');
+    topText = topPart.trim();
+    bottomText = rest.join(' ').trim();
+  } else {
+    bottomText = raw;
+  }
+
+  const basePng = await sharp(imageBuffer)
+    .rotate()
+    .resize(STICKER_SIZE, STICKER_SIZE, {
+      fit: 'contain',
+      background: { r: 0, g: 0, b: 0, alpha: 0 },
+    })
+    .png()
+    .toBuffer();
+
+  const composites = [];
+  if (topText) {
+    const topBlock = await renderCaptionOverlayBlock(topText, 130);
+    if (topBlock) {
+      composites.push({
+        input: topBlock.buffer,
+        left: Math.round((STICKER_SIZE - topBlock.width) / 2),
+        top: 14,
+      });
+    }
+  }
+
+  if (bottomText) {
+    const bottomBlock = await renderCaptionOverlayBlock(bottomText, 130);
+    if (bottomBlock) {
+      composites.push({
+        input: bottomBlock.buffer,
+        left: Math.round((STICKER_SIZE - bottomBlock.width) / 2),
+        top: Math.max(0, STICKER_SIZE - bottomBlock.height - 14),
+      });
+    }
+  }
+
+  if (composites.length === 0) {
+    return createStickerFromImage(imageBuffer);
+  }
+
+  const composedPng = await sharp(basePng).composite(composites).png().toBuffer();
+  return encodeStickerWebp(composedPng);
+}
+
+/**
  * Convierte una imagen (JPG/PNG/WEBP/GIF) en un sticker WebP 512x512 con fondo transparente
  * listo para enviar por WhatsApp con Baileys.
  *
