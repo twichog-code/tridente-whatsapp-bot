@@ -324,14 +324,14 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         type: 'user_input',
         content: [
           {
+            type: 'text',
+            text: `[NUEVA IMAGEN/FOTO DE ESTE TURNO: "${document.fileName}" — analiza ESTA imagen actual, sin confundirla con fotos de turnos anteriores]\n${enrichedPrompt}`,
+          },
+          {
             type: 'image',
             mime_type: document.mimeType,
             data: document.base64,
             resolution: 'high',
-          },
-          {
-            type: 'text',
-            text: enrichedPrompt,
           },
         ],
       },
@@ -340,7 +340,7 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         content: [
           {
             type: 'text',
-            text: `[Imagen adjunta: "${document.fileName}" — ya procesada en este turno]\n${formattedPrompt}`,
+            text: `[Imagen anterior: "${document.fileName}" — ya procesada en ese turno; el archivo ya no está adjunto]\n${formattedPrompt}`,
           },
         ],
       },
@@ -355,13 +355,13 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         type: 'user_input',
         content: [
           {
+            type: 'text',
+            text: `[NUEVO AUDIO/NOTA DE VOZ DE ESTE TURNO: "${document.fileName}" — escucha y analiza ESTE audio actual, sin confundirlo con audios de turnos anteriores]\n${enrichedPrompt}`,
+          },
+          {
             type: 'audio',
             mime_type: document.mimeType,
             data: document.base64,
-          },
-          {
-            type: 'text',
-            text: `Audio/nota de voz adjunto: "${document.fileName}".\n${enrichedPrompt}`,
           },
         ],
       },
@@ -370,7 +370,7 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         content: [
           {
             type: 'text',
-            text: `[Audio adjunto: "${document.fileName}"]\n${formattedPrompt}`,
+            text: `[Audio/nota de voz anterior: "${document.fileName}" — ya escuchado en ese turno; el audio ya no está adjunto]\n${formattedPrompt}`,
           },
         ],
       },
@@ -385,13 +385,13 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         type: 'user_input',
         content: [
           {
+            type: 'text',
+            text: `[NUEVO VIDEO DE ESTE TURNO: "${document.fileName}" — analiza ESTE video actual, sin confundirlo con videos de turnos anteriores]\n${enrichedPrompt}`,
+          },
+          {
             type: 'video',
             mime_type: document.mimeType,
             data: document.base64,
-          },
-          {
-            type: 'text',
-            text: `Video adjunto: "${document.fileName}".\n${enrichedPrompt}`,
           },
         ],
       },
@@ -400,7 +400,7 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         content: [
           {
             type: 'text',
-            text: `[Video adjunto: "${document.fileName}"]\n${formattedPrompt}`,
+            text: `[Video anterior: "${document.fileName}" — ya visto en ese turno; el video ya no está adjunto]\n${formattedPrompt}`,
           },
         ],
       },
@@ -415,13 +415,13 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         type: 'user_input',
         content: [
           {
+            type: 'text',
+            text: `[NUEVO PDF DE ESTE TURNO: "${document.fileName}" — analiza ESTE archivo actual]\n${enrichedPrompt}`,
+          },
+          {
             type: 'document',
             mime_type: document.mimeType,
             data: document.base64,
-          },
-          {
-            type: 'text',
-            text: `Archivo adjunto: "${document.fileName}".\n${enrichedPrompt}`,
           },
         ],
       },
@@ -430,7 +430,7 @@ function buildUserSteps(formattedPrompt, document, webContext, passiveGroupConte
         content: [
           {
             type: 'text',
-            text: `[PDF adjunto: "${document.fileName}"]\n${formattedPrompt}`,
+            text: `[PDF anterior: "${document.fileName}" — ya leído en ese turno; el archivo ya no está adjunto]\n${formattedPrompt}`,
           },
         ],
       },

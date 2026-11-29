@@ -52,6 +52,8 @@ const lastReplyBySender = new Map();
 const recentGlobalReplyTimestamps = [];
 // Caché pasivo de nombres visibles de participantes en grupos: Map<participantUser, pushName>
 const participantNames = new Map();
+// Mapa LID <-> PN en Baileys v7 para no dividir el historial de un chat privado en dos sesiones
+const canonicalChatIds = new Map();
 // Buffer pasivo acotado de los últimos mensajes normales por grupo (solo RAM, expira en 15 min)
 const groupPassiveBuffer = new Map();
 // Cola secuencial por chat para evitar choques de historial cuando 2 personas escriben `!` a la vez
@@ -241,9 +243,42 @@ function pickMediaMetadata(unwrappedContent) {
 }
 
 /**
- * Busca si el mensaje actual adjunta una foto/video/audio/documento o responde/cita uno previo.
+ * Resuelve una clave canónica única por chat (unifica `@lid` y `@s.whatsapp.net` de Baileys v7 en chats privados)
+ * para que la memoria y la cola del chat nunca se partan en dos historiales separados.
  * @param {object} msg
- * @returns {{ targetMsg: object, docMsg: { mediaKind: string, mimetype: string, fileName: string, fileLength: number } } | null}
+ * @returns {string}
+ */
+export function resolveCanonicalChatId(msg) {
+  const remoteJid = msg?.key?.remoteJid || '';
+  if (!remoteJid || remoteJid.endsWith('@g.us')) {
+    return remoteJid;
+  }
+
+  const altJid = msg?.key?.remoteJidAlt || '';
+  if (remoteJid.endsWith('@lid') && altJid.endsWith('@s.whatsapp.net')) {
+    setBoundedMap(canonicalChatIds, remoteJid, altJid, 1000);
+    return altJid;
+  }
+  if (remoteJid.endsWith('@s.whatsapp.net') && altJid.endsWith('@lid')) {
+    setBoundedMap(canonicalChatIds, altJid, remoteJid, 1000);
+    return remoteJid;
+  }
+
+  return canonicalChatIds.get(remoteJid) || remoteJid;
+}
+
+/**
+ * Busca si el mensaje actual adjunta una foto/sticker/video/audio/documento o responde/cita uno previo.
+ * Cuando es una cita, también conserva quién envió ese archivo/audio original y su texto/caption si tenía,
+ * evitando que el bot confunda quién mandó una nota de voz o foto en grupos y chats privados.
+ * @param {object} msg
+ * @returns {{
+ *   targetMsg: object,
+ *   docMsg: { mediaKind: string, mimetype: string, fileName: string, fileLength: number },
+ *   isQuoted: boolean,
+ *   quotedAuthor: string,
+ *   quotedCaption: string,
+ * } | null}
  */
 export function extractDocumentSource(msg) {
   const content = unwrapMessageContent(msg?.message);
@@ -255,15 +290,24 @@ export function extractDocumentSource(msg) {
     return {
       targetMsg: msg,
       docMsg: directMeta,
+      isQuoted: false,
+      quotedAuthor: '',
+      quotedCaption: '',
     };
   }
 
-  // Caso 2: respuesta/cita a un mensaje previo que contenía foto, video, audio o documento
+  // Caso 2: respuesta/cita a un mensaje previo que contenía foto, sticker, video, audio o documento
   const contextInfo = content.extendedTextMessage?.contextInfo;
   if (contextInfo?.quotedMessage) {
     const quotedContent = unwrapMessageContent(contextInfo.quotedMessage);
     const quotedMeta = pickMediaMetadata(quotedContent);
     if (quotedMeta) {
+      const quotedUserId = normalizeJidUser(contextInfo.participant);
+      const quotedAuthor =
+        (quotedUserId && participantNames.get(quotedUserId)) ||
+        (quotedUserId ? `Participante ${quotedUserId.slice(-4)}` : '');
+      const quotedCaption = extractMessageText({ message: quotedContent }) || '';
+
       return {
         targetMsg: {
           key: {
@@ -271,9 +315,13 @@ export function extractDocumentSource(msg) {
             id: contextInfo.stanzaId,
             participant: contextInfo.participant,
           },
-          message: contextInfo.quotedMessage,
+          // Usar el contenido ya desenvuelto garantiza que downloadMediaMessage funcione incluso con wrappers anidados
+          message: quotedContent,
         },
         docMsg: quotedMeta,
+        isQuoted: true,
+        quotedAuthor,
+        quotedCaption,
       };
     }
   }
@@ -804,6 +852,31 @@ async function handlePhotoFromStickerCommand(sock, { remoteJid, docSource, quote
 }
 
 /**
+ * Construye una etiqueta clara cuando el usuario cita una nota de voz, audio, foto, video, sticker o documento,
+ * indicando quién lo envió originalmente (y su caption si tenía) para nunca confundir autores ni archivos.
+ */
+function formatQuotedMediaContext(docSource) {
+  if (!docSource?.isQuoted) return '';
+
+  const labels = {
+    audio: 'un audio/nota de voz',
+    image: 'una foto',
+    sticker: 'un sticker',
+    video: 'un video',
+    document: 'un archivo',
+  };
+  const label = labels[docSource.docMsg?.mediaKind] || 'un archivo';
+  const captionPart = docSource.quotedCaption
+    ? ` | Texto original: "${docSource.quotedCaption.slice(0, 220)}"`
+    : '';
+
+  if (docSource.quotedAuthor) {
+    return `[Citando ${label} enviado por ${docSource.quotedAuthor}${captionPart}]`;
+  }
+  return `[Citando ${label} de un mensaje anterior en este chat${captionPart}]`;
+}
+
+/**
  * Procesa mensajes entrantes y responde ÚNICAMENTE cuando el texto (o caption del archivo)
  * empieza con `!` (no se activa con `!` solo). En grupos memoriza nombres y últimos mensajes
  * recientes en RAM de forma segura, y serializa cada chat para evitar choques de historial.
@@ -816,6 +889,7 @@ async function handleIncomingMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid;
   if (shouldIgnoreJid(remoteJid)) return;
 
+  const chatId = resolveCanonicalChatId(msg);
   const isGroup = remoteJid.endsWith('@g.us');
   if (isGroup) {
     rememberGroupParticipant(msg);
@@ -831,13 +905,13 @@ async function handleIncomingMessage(sock, msg) {
     // Guardar mensaje normal (sin `!`) en el buffer pasivo reciente del grupo para dar contexto sin enredos
     if (isGroup && !rawText.trim().startsWith(COMMAND_PREFIX)) {
       const { senderName } = resolveSenderInfo(sock, msg, true);
-      recordGroupContext(remoteJid, senderName, rawText);
+      recordGroupContext(chatId, senderName, rawText);
     }
     return;
   }
 
   const { senderId, senderName } = resolveSenderInfo(sock, msg, isGroup);
-  if (!checkRateLimit(remoteJid, senderId)) return;
+  if (!checkRateLimit(chatId, senderId)) return;
 
   const quotedTarget = isGroup ? msg : undefined;
   const docSource = extractDocumentSource(msg);
@@ -848,11 +922,11 @@ async function handleIncomingMessage(sock, msg) {
   console.log(
     `[WhatsApp] Comando ! en ${maskJid(remoteJid)}` +
       `${isGroup ? ` [${senderName}]` : ''}` +
-      `${docSource ? ` [${docSource.docMsg.mediaKind}]` : ''}` +
+      `${docSource ? ` [${docSource.docMsg.mediaKind}${docSource.isQuoted ? ':citado' : ''}]` : ''}` +
       `: "${prompt.slice(0, 80)}"`
   );
 
-  await enqueueForChat(remoteJid, async () => {
+  await enqueueForChat(chatId, async () => {
     try {
       if (isHelpCmd) {
         await sendBotReply(sock, remoteJid, HELP_MESSAGE, quotedTarget);
@@ -860,8 +934,8 @@ async function handleIncomingMessage(sock, msg) {
       }
 
       if (prompt.toLowerCase() === 'reset') {
-        clearConversationHistory(remoteJid);
-        clearGroupContext(remoteJid);
+        clearConversationHistory(chatId);
+        clearGroupContext(chatId);
         await sendBotReply(
           sock,
           remoteJid,
@@ -924,12 +998,14 @@ async function handleIncomingMessage(sock, msg) {
         });
       }
 
-      const quotedContext = !docSource ? extractQuotedTextContext(msg) : '';
+      const quotedContext = docSource
+        ? formatQuotedMediaContext(docSource)
+        : extractQuotedTextContext(msg);
       // Solo inyectar contexto pasivo del grupo en preguntas de texto sin archivo ni cita directa (evita distracciones/enredos)
       const passiveGroupContext =
-        isGroup && !docSource && !quotedContext ? getRecentGroupContext(remoteJid) : '';
+        isGroup && !docSource && !quotedContext ? getRecentGroupContext(chatId) : '';
 
-      const reply = await generateReply(remoteJid, prompt, {
+      const reply = await generateReply(chatId, prompt, {
         document: preparedDocument,
         isGroup,
         senderName,
