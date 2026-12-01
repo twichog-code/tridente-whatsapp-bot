@@ -18,6 +18,7 @@ import {
   clearConversationHistory,
   generateReply,
 } from './geminiService.js';
+import { searchAndDownloadMusicPreview } from './musicService.js';
 import {
   convertStickerToImage,
   createMemeStickerFromImage,
@@ -31,6 +32,7 @@ const INITIAL_RECONNECT_DELAY_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 30_000;
 const COMMAND_PREFIX = '!';
 const STICKER_CMD_REGEX = /^(sticker|s)(?:\s+([\s\S]+))?$/i;
+const MUSIC_CMD_REGEX = /^(m[uú]sica|canci[oó]n|mp3|song)(?:\s+([\s\S]+))?$/i;
 const HELP_CMD_REGEX = /^(ayuda|help|menu|menú|comandos)$/i;
 const TO_PHOTO_CMD_REGEX = /^(foto|img|imagen)$/i;
 const MIN_USER_INTERVAL_MS = 3000;
@@ -543,6 +545,20 @@ export function parseStickerCommand(prompt) {
 }
 
 /**
+ * Analiza si un prompt es un comando para enviar audio musical (`!musica <canción>`, `!mp3 <canción>`).
+ * @param {string} prompt
+ * @returns {{ isMusic: boolean, query: string }}
+ */
+export function parseMusicCommand(prompt) {
+  const match = String(prompt || '').trim().match(MUSIC_CMD_REGEX);
+  if (!match) return { isMusic: false, query: '' };
+  return {
+    isMusic: true,
+    query: (match[2] || '').trim(),
+  };
+}
+
+/**
  * Enmascara un número de teléfono para no exponerlo en los logs (ej. 584127828100 -> ********8100).
  * @param {string} phone
  * @returns {string}
@@ -753,6 +769,25 @@ async function sendBotImage(sock, remoteJid, imageBuffer, caption = '', quotedMs
 }
 
 /**
+ * Envía un audio musical (preview oficial de 30s) como archivo reproducible en WhatsApp.
+ */
+async function sendBotAudio(sock, remoteJid, audioBuffer, { mimeType, fileName }, quotedMsg = undefined) {
+  const options = quotedMsg ? { quoted: quotedMsg } : undefined;
+  const sent = await sock.sendMessage(
+    remoteJid,
+    {
+      audio: audioBuffer,
+      mimetype: mimeType || 'audio/mpeg',
+      fileName: fileName || 'musica.mp3',
+      ptt: false,
+    },
+    options
+  );
+  trackSentMessage(sent);
+  return sent;
+}
+
+/**
  * Envía un sticker WebP y registra su ID para evitar bucles.
  */
 async function sendBotSticker(sock, remoteJid, webpBuffer, quotedMsg = undefined) {
@@ -801,6 +836,7 @@ const HELP_MESSAGE = [
   'Actívame siempre empezando con `!`:',
   '',
   '• `!pregunta` — Chat inteligente, lógica y búsqueda en vivo (BCV, noticias, finanzas globales).',
+  '• `!musica <canción>` (o `!mp3 <canción>`) — Envía el audio oficial de 30s (coro/preview) + enlace para oírla completa.',
   '• `!canta <canción>` — Busca la letra real en internet y la canta sin inventar.',
   '• `!sticker` o `!s` — Sobre una *foto* crea sticker; con `!sticker arriba | abajo` hace sticker meme; con `!sticker texto 😂` hace sticker con emojis HD.',
   '• `!foto` o `!img` — Respondiendo a un *sticker*, lo convierte a imagen PNG.',
@@ -808,6 +844,52 @@ const HELP_MESSAGE = [
   '• `!reset` — Borra la memoria de este chat.',
   '• `!ayuda` — Muestra este menú.',
 ].join('\n');
+
+/**
+ * Procesa el comando `!musica` / `!mp3` / `!cancion`: busca el preview oficial de 30s (iTunes -> Deezer)
+ * y envía la ficha + el audio reproducible directo al chat.
+ */
+async function handleMusicCommand(sock, { remoteJid, query, quotedTarget }) {
+  if (!query) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Escribe el nombre de la canción o artista después del comando, pana. Ejemplo: `!musica Me Rehúso Danny Ocean`',
+      quotedTarget
+    );
+    return;
+  }
+
+  await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+
+  const track = await searchAndDownloadMusicPreview(query);
+  if (!track) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      `Busqué *"${query}"* en Apple Music y Deezer pero no conseguí un preview de audio disponible. Prueba poniendo canción + artista.`,
+      quotedTarget
+    );
+    return;
+  }
+
+  const infoLines = [
+    `🎵 *${track.title}* — ${track.artist}`,
+    track.album ? `💿 Álbum: ${track.album}` : '',
+    `🎧 Preview oficial (30s vía ${track.source})`,
+    track.link ? `🔗 Completa: ${track.link}` : '',
+  ].filter(Boolean);
+
+  await sendBotReply(sock, remoteJid, infoLines.join('\n'), quotedTarget);
+  await sendBotAudio(
+    sock,
+    remoteJid,
+    track.buffer,
+    { mimeType: track.mimeType, fileName: track.fileName },
+    quotedTarget
+  );
+  console.log(`[WhatsApp] Preview musical "${track.title}" (${track.source}) enviado a ${maskJid(remoteJid)}.`);
+}
 
 /**
  * Procesa el comando `!sticker` / `!s` (foto limpia, foto estilo meme `arriba | abajo`, o texto/emojis).
@@ -986,6 +1068,7 @@ async function handleIncomingMessage(sock, msg) {
   const quotedTarget = isGroup ? msg : undefined;
   const docSource = extractDocumentSource(msg);
   const stickerCmd = parseStickerCommand(prompt);
+  const musicCmd = parseMusicCommand(prompt);
   const isHelpCmd = HELP_CMD_REGEX.test(prompt);
   const isToPhotoCmd = TO_PHOTO_CMD_REGEX.test(prompt);
 
@@ -1029,6 +1112,15 @@ async function handleIncomingMessage(sock, msg) {
           remoteJid,
           stickerText: stickerCmd.text,
           docSource,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (musicCmd.isMusic) {
+        await handleMusicCommand(sock, {
+          remoteJid,
+          query: musicCmd.query,
           quotedTarget,
         });
         return;

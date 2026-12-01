@@ -79,7 +79,9 @@ ALTER TABLE whatsapp_auth ENABLE ROW LEVEL SECURITY;
 - **Visión en alta resolución de fotos, stickers, videos, notas de video, audios/notas de voz y archivos (PDF, Word `.docx`, Excel `.xlsx`, PowerPoint `.pptx` y texto)**:
   - Envía la foto, video (hasta 18 MB) o archivo directamente con un comentario que empiece con `!`, **o**
   - Responde (citando) a una foto, sticker, video, nota de video circular, nota de voz/audio o archivo ya enviado en el chat escribiendo `!transcribe este audio` / `!analiza esto`.
-- **Canciones con letras reales (`!canta <canción>`)**: busca la letra real verificada en internet (LRCLIB + Tavily) en lugar de inventar versos.
+- **Canciones con letras reales (`!canta <canción>`) y audio oficial (`!musica <canción>`):**
+  - `!canta <canción>` busca la letra real verificada en internet (LRCLIB + Tavily) en lugar de inventar versos.
+  - `!musica <canción>` (o `!mp3 <canción>`) envía al chat el preview oficial de 30 segundos (priorizando el coro vía iTunes/Apple Music con respaldo en Deezer MP3) más el enlace oficial.
 - **Información actual en tiempo real (internet en vivo)**:
   - **Divisas en Venezuela**: tasas exactas de Dólar/Euro BCV y Paralelo directo vía DolarAPI.
   - **Cualquier tema del mundo**: si agregas `TAVILY_API_KEY` lee páginas web completas de todo el mundo; si no, usa Google News RSS + Wikipedia ES automáticamente (también puedes forzar búsqueda con `!busca ...`).
