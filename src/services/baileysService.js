@@ -4,6 +4,7 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   fetchLatestWaWebVersion,
+  makeCacheableSignalKeyStore,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import qrcode from 'qrcode-terminal';
@@ -46,6 +47,9 @@ let isShuttingDown = false;
 let connectionStatus = 'disconnected';
 let authStorageMode = 'local';
 let lastWhatsAppError = null;
+let lastUpsertAt = null;
+let lastEventSummary = null;
+let lastBaileysError = null;
 
 const sentByBotIds = new Set();
 const recentBotReplies = new Map();
@@ -74,6 +78,8 @@ const baileysLogger = {
   info() {},
   warn() {},
   error(obj, msg) {
+    const detail = obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || '';
+    lastBaileysError = `${new Date().toISOString()} ${msg || ''} ${detail}`.trim().slice(0, 180);
     console.error('[Baileys Error]', msg || '', obj instanceof Error ? obj.message : obj || '');
   },
 };
@@ -100,6 +106,18 @@ export function getAuthStorageMode() {
  */
 export function getLastWhatsAppError() {
   return lastWhatsAppError;
+}
+
+/**
+ * Devuelve telemetría segura (sin contenido privado) del socket y último evento para `/health`.
+ */
+export function getWhatsAppDiagnostics() {
+  return {
+    wsOpen: Boolean(activeSocket?.ws?.isOpen),
+    lastUpsertAt,
+    lastEvent: lastEventSummary,
+    lastBaileysError,
+  };
 }
 
 /**
@@ -160,7 +178,9 @@ function unwrapMessageContent(rawContent) {
   if (!content) return null;
 
   for (let depth = 0; depth < 6; depth++) {
-    if (content.ephemeralMessage?.message) {
+    if (content.deviceSentMessage?.message) {
+      content = content.deviceSentMessage.message;
+    } else if (content.ephemeralMessage?.message) {
       content = content.ephemeralMessage.message;
     } else if (content.viewOnceMessage?.message) {
       content = content.viewOnceMessage.message;
@@ -170,6 +190,12 @@ function unwrapMessageContent(rawContent) {
       content = content.viewOnceMessageV2Extension.message;
     } else if (content.documentWithCaptionMessage?.message) {
       content = content.documentWithCaptionMessage.message;
+    } else if (content.editedMessage?.message) {
+      content = content.editedMessage.message;
+    } else if (content.associatedChildMessage?.message) {
+      content = content.associatedChildMessage.message;
+    } else if (content.botInvokeMessage?.message) {
+      content = content.botInvokeMessage.message;
     } else {
       break;
     }
@@ -917,12 +943,22 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   const rawText = extractMessageText(msg);
-  if (!rawText) return;
+  const msgKeys = msg.message ? Object.keys(msg.message).slice(0, 3).join(',') : 'empty';
+  const baseTag = `jid=${maskJid(remoteJid)} fromMe=${Boolean(msg.key.fromMe)} keys=${msgKeys}`;
 
-  if (isEchoOfBotReply(msg, remoteJid, rawText)) return;
+  if (!rawText) {
+    lastEventSummary = `${baseTag} outcome=no-text`;
+    return;
+  }
+
+  if (isEchoOfBotReply(msg, remoteJid, rawText)) {
+    lastEventSummary = `${baseTag} outcome=bot-echo`;
+    return;
+  }
 
   const prompt = extractTriggeredPrompt(rawText);
   if (!prompt) {
+    lastEventSummary = `${baseTag} outcome=no-prefix`;
     // Guardar mensaje normal (sin `!`) en el buffer pasivo reciente del grupo para dar contexto sin enredos
     if (isGroup && !rawText.trim().startsWith(COMMAND_PREFIX)) {
       const { senderName } = resolveSenderInfo(sock, msg, true);
@@ -932,7 +968,12 @@ async function handleIncomingMessage(sock, msg) {
   }
 
   const { senderId, senderName } = resolveSenderInfo(sock, msg, isGroup);
-  if (!checkRateLimit(chatId, senderId)) return;
+  if (!checkRateLimit(chatId, senderId)) {
+    lastEventSummary = `${baseTag} outcome=rate-limited`;
+    return;
+  }
+
+  lastEventSummary = `${baseTag} outcome=triggered`;
 
   const quotedTarget = isGroup ? msg : undefined;
   const docSource = extractDocumentSource(msg);
@@ -1116,11 +1157,15 @@ export async function startWhatsApp() {
 
   const sock = makeWASocket({
     version,
-    auth: state,
+    auth: {
+      creds: state.creds,
+      keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+    },
     logger: baileysLogger,
     browser: Browsers.ubuntu('Chrome'),
     markOnlineOnConnect: true,
     syncFullHistory: false,
+    keepAliveIntervalMs: 25_000,
   });
 
   activeSocket = sock;
@@ -1217,7 +1262,17 @@ export async function startWhatsApp() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (sock !== activeSocket || type !== 'notify' || !Array.isArray(messages)) return;
+    if (sock !== activeSocket || !Array.isArray(messages)) return;
+
+    const nonStatus = messages.filter((m) => !shouldIgnoreJid(m?.key?.remoteJid));
+    if (nonStatus.length > 0) {
+      lastUpsertAt = new Date().toISOString();
+      if (type !== 'notify') {
+        lastEventSummary = `upsert:${type} count=${nonStatus.length} (ignored)`;
+      }
+    }
+
+    if (type !== 'notify') return;
 
     await Promise.allSettled(messages.map((msg) => handleIncomingMessage(sock, msg)));
   });

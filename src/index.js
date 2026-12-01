@@ -4,6 +4,7 @@ import {
   getAuthStorageMode,
   getConnectionStatus,
   getLastWhatsAppError,
+  getWhatsAppDiagnostics,
   startWhatsApp,
   stopWhatsApp,
 } from './services/baileysService.js';
@@ -19,6 +20,7 @@ app.get('/health', (_req, res) => {
     status: 'ok',
     service: 'whatsapp-gemini-chatbot',
     whatsapp: getConnectionStatus(),
+    diagnostics: getWhatsAppDiagnostics(),
     lastError: getLastWhatsAppError(),
     authStorage: getAuthStorageMode(),
     webSearch: getWebSearchMode(),
