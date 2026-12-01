@@ -141,31 +141,39 @@ async function resolveAuthState() {
   return useMultiFileAuthState(AUTH_DIR);
 }
 
+const MIN_KNOWN_WA_VERSION = [2, 3000, 1056633114];
+let cachedLatestWaVersion = null;
+
 /**
  * Obtiene la versión real más reciente de WhatsApp Web directamente desde web.whatsapp.com/sw.js.
- * Si falla, usa fetchLatestBaileysVersion() y, como último respaldo seguro, una versión reciente fija.
+ * Cachea la última versión válida en RAM y nunca retrocede a revisiones viejas que WhatsApp rechaza con 405.
  * @returns {Promise<[number, number, number]>}
  */
 async function resolveLatestWaVersion() {
   try {
     const waWeb = await fetchLatestWaWebVersion();
-    if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
+    if (waWeb?.isLatest && Array.isArray(waWeb.version) && waWeb.version[2] >= MIN_KNOWN_WA_VERSION[2]) {
+      cachedLatestWaVersion = waWeb.version;
       return waWeb.version;
     }
   } catch (err) {
     console.warn(`[WhatsApp] Falló fetchLatestWaWebVersion (${err?.message || err}); usando respaldo.`);
   }
 
+  if (cachedLatestWaVersion) {
+    return cachedLatestWaVersion;
+  }
+
   try {
     const fallback = await fetchLatestBaileysVersion();
-    if (Array.isArray(fallback?.version)) {
+    if (Array.isArray(fallback?.version) && fallback.version[2] >= MIN_KNOWN_WA_VERSION[2]) {
       return fallback.version;
     }
   } catch (err) {
-    console.warn(`[WhatsApp] Falló fetchLatestBaileysVersion (${err?.message || err}); usando versión local.`);
+    console.warn(`[WhatsApp] Falló fetchLatestBaileysVersion (${err?.message || err}); usando versión reciente.`);
   }
 
-  return [2, 3000, 1043857760];
+  return MIN_KNOWN_WA_VERSION;
 }
 
 /**
