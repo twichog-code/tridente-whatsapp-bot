@@ -31,6 +31,39 @@ function deserializeFromJsonb(raw) {
 }
 
 /**
+ * Parche de compatibilidad para Baileys v7 (`libsignal.js:418`):
+ * `storeSenderKey` guarda el `SenderKeyRecord` usando `JSON.stringify(key.serialize())` sin `BufferJSON.replacer`,
+ * lo que convierte Buffers internos (`seed`, `public`, `private`) en `{ type: 'Buffer', data: [num, ...] }`.
+ * Al leerlo luego, `BufferJSON.reviver` solo revive `data` si es string base64, provocando:
+ * `TypeError: Expected Buffer instead of: Object` en `SenderMessageKey` / `GroupCipher.decrypt`.
+ * Esta función normaliza recursivamente cualquier `{ type: 'Buffer', data: number[] }` a base64
+ * tanto al leer filas viejas de Supabase como al guardar nuevas.
+ * @param {Buffer} buf
+ * @returns {Buffer}
+ */
+export function normalizeSenderKeyBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return buf;
+  try {
+    const parsed = JSON.parse(buf.toString('utf8'));
+    const fixedJson = JSON.stringify(parsed, (_key, val) => {
+      if (
+        val &&
+        typeof val === 'object' &&
+        val.type === 'Buffer' &&
+        Array.isArray(val.data) &&
+        val.data.every((n) => typeof n === 'number')
+      ) {
+        return { type: 'Buffer', data: Buffer.from(val.data).toString('base64') };
+      }
+      return val;
+    });
+    return Buffer.from(fixedJson, 'utf8');
+  } catch {
+    return buf;
+  }
+}
+
+/**
  * Adaptador de estado de autenticación de Baileys respaldado por Supabase.
  *
  * SQL requerido en Supabase:
@@ -142,6 +175,8 @@ export async function useSupabaseAuthState(supabaseUrl, supabaseKey, options = {
               let value = deserializeFromJsonb(row.data);
               if (type === 'app-state-sync-key' && value) {
                 value = proto.Message.AppStateSyncKeyData.fromObject(value);
+              } else if (type === 'sender-key' && Buffer.isBuffer(value)) {
+                value = normalizeSenderKeyBuffer(value);
               }
               result[originalId] = value;
             }
@@ -160,9 +195,13 @@ export async function useSupabaseAuthState(supabaseUrl, supabaseKey, options = {
               const dbId = buildId(`${category}-${id}`);
 
               if (value !== null && value !== undefined) {
+                const safeValue =
+                  category === 'sender-key' && Buffer.isBuffer(value)
+                    ? normalizeSenderKeyBuffer(value)
+                    : value;
                 rowsToUpsert.push({
                   id: dbId,
-                  data: serializeForJsonb(value),
+                  data: serializeForJsonb(safeValue),
                 });
               } else {
                 idsToDelete.push(dbId);

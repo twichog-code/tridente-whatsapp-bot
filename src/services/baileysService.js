@@ -45,6 +45,7 @@ let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 let isShuttingDown = false;
 let connectionStatus = 'disconnected';
 let authStorageMode = 'local';
+let lastWhatsAppError = null;
 
 const sentByBotIds = new Set();
 const recentBotReplies = new Map();
@@ -94,6 +95,14 @@ export function getAuthStorageMode() {
 }
 
 /**
+ * Devuelve el último error de conexión/arranque de WhatsApp (o null si está limpio), útil para `/health`.
+ * @returns {string | null}
+ */
+export function getLastWhatsAppError() {
+  return lastWhatsAppError;
+}
+
+/**
  * Inicializa el estado de autenticación usando Supabase si SUPABASE_URL y SUPABASE_KEY están definidos;
  * de lo contrario usa useMultiFileAuthState('auth_info') como respaldo local.
  */
@@ -116,17 +125,29 @@ async function resolveAuthState() {
 
 /**
  * Obtiene la versión real más reciente de WhatsApp Web directamente desde web.whatsapp.com/sw.js.
- * Si falla, usa fetchLatestBaileysVersion() como respaldo.
+ * Si falla, usa fetchLatestBaileysVersion() y, como último respaldo seguro, una versión reciente fija.
  * @returns {Promise<[number, number, number]>}
  */
 async function resolveLatestWaVersion() {
-  const waWeb = await fetchLatestWaWebVersion();
-  if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
-    return waWeb.version;
+  try {
+    const waWeb = await fetchLatestWaWebVersion();
+    if (waWeb?.isLatest && Array.isArray(waWeb.version)) {
+      return waWeb.version;
+    }
+  } catch (err) {
+    console.warn(`[WhatsApp] Falló fetchLatestWaWebVersion (${err?.message || err}); usando respaldo.`);
   }
 
-  const fallback = await fetchLatestBaileysVersion();
-  return fallback.version;
+  try {
+    const fallback = await fetchLatestBaileysVersion();
+    if (Array.isArray(fallback?.version)) {
+      return fallback.version;
+    }
+  } catch (err) {
+    console.warn(`[WhatsApp] Falló fetchLatestBaileysVersion (${err?.message || err}); usando versión local.`);
+  }
+
+  return [2, 3000, 1043857760];
 }
 
 /**
@@ -1051,10 +1072,23 @@ function disposeActiveSocket() {
   activeSocket = null;
 }
 
+function scheduleReconnect(reasonLabel) {
+  if (isShuttingDown) return;
+  clearTimeout(reconnectTimer);
+  const waitSec = Math.round(reconnectDelayMs / 1000);
+  console.warn(`[WhatsApp] ${reasonLabel}. Reintentando en ${waitSec}s...`);
+  reconnectTimer = setTimeout(() => {
+    startWhatsApp().catch((err) => {
+      console.error('[WhatsApp] Error inesperado al reconectar:', err);
+    });
+  }, reconnectDelayMs);
+  reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+}
+
 /**
  * Inicia la conexión con WhatsApp usando Baileys, muestra el QR en terminal
  * (o solicita código de emparejamiento de 8 dígitos si se define WHATSAPP_PAIRING_NUMBER)
- * y reconecta automáticamente ante desconexiones inesperadas.
+ * y reconecta automáticamente ante desconexiones o errores transitorios al arrancar.
  */
 export async function startWhatsApp() {
   isShuttingDown = false;
@@ -1063,8 +1097,21 @@ export async function startWhatsApp() {
   disposeActiveSocket();
   connectionStatus = 'connecting';
 
-  const { state, saveCreds } = await resolveAuthState();
-  const version = await resolveLatestWaVersion();
+  let state;
+  let saveCreds;
+  let version;
+  try {
+    const auth = await resolveAuthState();
+    state = auth.state;
+    saveCreds = auth.saveCreds;
+    version = await resolveLatestWaVersion();
+  } catch (err) {
+    connectionStatus = 'disconnected';
+    lastWhatsAppError = `Error al iniciar sesión: ${err?.message || err}`;
+    scheduleReconnect(lastWhatsAppError);
+    return null;
+  }
+
   console.log(`[WhatsApp] Usando versión de WhatsApp Web: ${version.join('.')}`);
 
   const sock = makeWASocket({
@@ -1120,6 +1167,7 @@ export async function startWhatsApp() {
 
     if (connection === 'open') {
       connectionStatus = 'open';
+      lastWhatsAppError = null;
       reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
       console.log(
         '[WhatsApp] Conexión establecida correctamente. El bot está listo para responder (solo con prefijo !).'
@@ -1139,6 +1187,7 @@ export async function startWhatsApp() {
 
       if (isLoggedOut) {
         connectionStatus = 'logged_out';
+        lastWhatsAppError = `Sesión cerrada desde el dispositivo (${statusCode ?? 401})`;
         const resetHint =
           authStorageMode === 'supabase'
             ? 'Vacía la tabla "whatsapp_auth" en Supabase'
@@ -1150,6 +1199,7 @@ export async function startWhatsApp() {
       }
 
       connectionStatus = 'disconnected';
+      lastWhatsAppError = `Desconectado (${statusCode ?? 'desconocido'}): ${reasonMsg}`;
       clearTimeout(reconnectTimer);
 
       if (isRestartRequired) {
@@ -1160,18 +1210,9 @@ export async function startWhatsApp() {
         return;
       }
 
-      console.warn(
-        `[WhatsApp] Conexión perdida (código: ${statusCode ?? 'desconocido'}, motivo: ${reasonMsg}). ` +
-          `Reintentando en ${Math.round(reconnectDelayMs / 1000)}s...`
+      scheduleReconnect(
+        `Conexión perdida (código: ${statusCode ?? 'desconocido'}, motivo: ${reasonMsg})`
       );
-
-      reconnectTimer = setTimeout(() => {
-        startWhatsApp().catch((err) => {
-          console.error('[WhatsApp] Error al reconectar:', err);
-        });
-      }, reconnectDelayMs);
-
-      reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
     }
   });
 

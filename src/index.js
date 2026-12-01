@@ -3,6 +3,7 @@ import express from 'express';
 import {
   getAuthStorageMode,
   getConnectionStatus,
+  getLastWhatsAppError,
   startWhatsApp,
   stopWhatsApp,
 } from './services/baileysService.js';
@@ -18,6 +19,7 @@ app.get('/health', (_req, res) => {
     status: 'ok',
     service: 'whatsapp-gemini-chatbot',
     whatsapp: getConnectionStatus(),
+    lastError: getLastWhatsAppError(),
     authStorage: getAuthStorageMode(),
     webSearch: getWebSearchMode(),
     model: getModelInfo(),
