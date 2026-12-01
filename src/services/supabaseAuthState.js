@@ -82,6 +82,19 @@ export function normalizeSenderKeyBuffer(buf) {
  * @returns {Promise<{ state: { creds: any, keys: { get: Function, set: Function } }, saveCreds: Function }>}
  */
 const BATCH_SIZE = 100;
+const SUPABASE_FETCH_TIMEOUT_MS = 12_000;
+
+/**
+ * Envuelve `fetch` con timeout duro para que una conexión TCP colgada contra Supabase
+ * jamás bloquee indefinidamente el `messageMutex` global de Baileys.
+ */
+function fetchWithTimeout(input, init = {}) {
+  const timeoutSignal = AbortSignal.timeout(SUPABASE_FETCH_TIMEOUT_MS);
+  const signal = init.signal
+    ? AbortSignal.any([init.signal, timeoutSignal])
+    : timeoutSignal;
+  return fetch(input, { ...init, signal });
+}
 
 function chunkArray(items, size) {
   const chunks = [];
@@ -104,6 +117,9 @@ export async function useSupabaseAuthState(supabaseUrl, supabaseKey, options = {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: fetchWithTimeout,
     },
   });
 

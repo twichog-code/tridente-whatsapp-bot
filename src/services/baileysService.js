@@ -49,6 +49,7 @@ let isShuttingDown = false;
 let connectionStatus = 'disconnected';
 let authStorageMode = 'local';
 let lastWhatsAppError = null;
+let lastOpenAt = null;
 let lastUpsertAt = null;
 let lastEventSummary = null;
 let lastBaileysError = null;
@@ -116,6 +117,7 @@ export function getLastWhatsAppError() {
 export function getWhatsAppDiagnostics() {
   return {
     wsOpen: Boolean(activeSocket?.ws?.isOpen),
+    lastOpenAt,
     lastUpsertAt,
     lastEvent: lastEventSummary,
     lastBaileysError,
@@ -1265,7 +1267,11 @@ export async function startWhatsApp() {
     browser: Browsers.ubuntu('Chrome'),
     markOnlineOnConnect: true,
     syncFullHistory: false,
+    shouldSyncHistoryMessage: () => false,
+    shouldIgnoreJid: (jid) => shouldIgnoreJid(jid),
     keepAliveIntervalMs: 25_000,
+    defaultQueryTimeoutMs: 25_000,
+    transactionOpts: { maxCommitRetries: 3, delayBetweenTriesMs: 1000 },
   });
 
   activeSocket = sock;
@@ -1312,6 +1318,7 @@ export async function startWhatsApp() {
 
     if (connection === 'open') {
       connectionStatus = 'open';
+      lastOpenAt = new Date().toISOString();
       lastWhatsAppError = null;
       reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
       console.log(
