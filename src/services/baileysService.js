@@ -53,11 +53,13 @@ let lastOpenAt = null;
 let lastUpsertAt = null;
 let lastEventSummary = null;
 let lastBaileysError = null;
-let lastBaileysWarn = null;
+let recentBaileysWarns = [];
 let rawMessageCount = 0;
 let lastRawMessageAt = null;
 let lastRawMessageInfo = null;
-let lastIbEvent = null;
+let recentIbEvents = [];
+let activeIqStatus = null;
+let receivedPendingNotifications = null;
 
 const sentByBotIds = new Set();
 const recentBotReplies = new Map();
@@ -85,12 +87,20 @@ const baileysLogger = {
   debug() {},
   info() {},
   warn(obj, msg) {
-    const detail = obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || '';
-    lastBaileysWarn = `${new Date().toISOString()} ${msg || ''} ${detail}`.trim().slice(0, 180);
+    const text =
+      typeof obj === 'string'
+        ? obj
+        : `${msg || ''} ${obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || ''}`.trim();
+    const entry = `${new Date().toISOString()} ${text || 'warn'}`.slice(0, 180);
+    recentBaileysWarns = [...recentBaileysWarns.slice(-4), entry];
+    console.warn('[Baileys Warn]', text || obj || '');
   },
   error(obj, msg) {
-    const detail = obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || '';
-    lastBaileysError = `${new Date().toISOString()} ${msg || ''} ${detail}`.trim().slice(0, 180);
+    const text =
+      typeof obj === 'string'
+        ? obj
+        : `${msg || ''} ${obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || ''}`.trim();
+    lastBaileysError = `${new Date().toISOString()} ${text || 'error'}`.slice(0, 180);
     console.error('[Baileys Error]', msg || '', obj instanceof Error ? obj.message : obj || '');
   },
 };
@@ -125,14 +135,17 @@ export function getLastWhatsAppError() {
 export function getWhatsAppDiagnostics() {
   return {
     wsOpen: Boolean(activeSocket?.ws?.isOpen),
+    me: activeSocket?.user?.id ? maskJid(activeSocket.user.id) : null,
     lastOpenAt,
+    activeIqStatus,
+    receivedPendingNotifications,
     rawMessageCount,
     lastRawMessageAt,
     lastRawMessageInfo,
-    lastIbEvent,
+    recentIbEvents,
     lastUpsertAt,
     lastEvent: lastEventSummary,
-    lastBaileysWarn,
+    recentBaileysWarns,
     lastBaileysError,
   };
 }
@@ -1289,6 +1302,8 @@ export async function startWhatsApp() {
 
   activeSocket = sock;
   rawMessageCount = 0;
+  activeIqStatus = null;
+  recentIbEvents = [];
 
   // Telemetría cruda del WebSocket (sin texto privado) para saber si WhatsApp está entregando frames CB:message
   sock.ws?.on?.('CB:message', (node) => {
@@ -1304,7 +1319,7 @@ export async function startWhatsApp() {
   sock.ws?.on?.('CB:ib', (node) => {
     if (sock !== activeSocket) return;
     const childTag = Array.isArray(node?.content) && node.content[0]?.tag ? node.content[0].tag : 'ib';
-    lastIbEvent = `${new Date().toISOString()} ${childTag}`;
+    recentIbEvents = [...recentIbEvents.slice(-4), `${new Date().toISOString()} ${childTag}`];
   });
 
   const pairingNumber = (process.env.WHATSAPP_PAIRING_NUMBER || '').replace(/\D/g, '');
@@ -1320,6 +1335,9 @@ export async function startWhatsApp() {
   sock.ev.on('connection.update', async (update) => {
     if (sock !== activeSocket) return;
     const { connection, lastDisconnect, qr } = update;
+    if (typeof update.receivedPendingNotifications === 'boolean') {
+      receivedPendingNotifications = update.receivedPendingNotifications;
+    }
 
     if (qr) {
       if (pairingNumber && !sock.authState.creds.registered) {
@@ -1355,6 +1373,24 @@ export async function startWhatsApp() {
       console.log(
         '[WhatsApp] Conexión establecida correctamente. El bot está listo para responder (solo con prefijo !).'
       );
+
+      // Garantizar salida de modo pasivo (`<active/>`) incluso si `uploadPreKeys` falló silenciosamente dentro de Baileys
+      try {
+        await sock.query({
+          tag: 'iq',
+          attrs: {
+            to: 's.whatsapp.net',
+            xmlns: 'passive',
+            type: 'set',
+          },
+          content: [{ tag: 'active', attrs: {} }],
+        });
+        await sock.sendPresenceUpdate('available').catch(() => {});
+        activeIqStatus = `ok@${new Date().toISOString()}`;
+      } catch (err) {
+        activeIqStatus = `err: ${err?.message || err}`;
+        console.warn('[WhatsApp] Error enviando IQ active explícito:', err?.message || err);
+      }
     }
 
     if (connection === 'close') {
