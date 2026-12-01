@@ -1293,7 +1293,6 @@ export async function startWhatsApp() {
     browser: Browsers.ubuntu('Chrome'),
     markOnlineOnConnect: true,
     syncFullHistory: false,
-    shouldSyncHistoryMessage: () => false,
     shouldIgnoreJid: (jid) => shouldIgnoreJid(jid),
     keepAliveIntervalMs: 25_000,
     defaultQueryTimeoutMs: 25_000,
