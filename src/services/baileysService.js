@@ -53,6 +53,11 @@ let lastOpenAt = null;
 let lastUpsertAt = null;
 let lastEventSummary = null;
 let lastBaileysError = null;
+let lastBaileysWarn = null;
+let rawMessageCount = 0;
+let lastRawMessageAt = null;
+let lastRawMessageInfo = null;
+let lastIbEvent = null;
 
 const sentByBotIds = new Set();
 const recentBotReplies = new Map();
@@ -79,7 +84,10 @@ const baileysLogger = {
   trace() {},
   debug() {},
   info() {},
-  warn() {},
+  warn(obj, msg) {
+    const detail = obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || '';
+    lastBaileysWarn = `${new Date().toISOString()} ${msg || ''} ${detail}`.trim().slice(0, 180);
+  },
   error(obj, msg) {
     const detail = obj instanceof Error ? obj.message : obj?.err?.message || obj?.error?.message || '';
     lastBaileysError = `${new Date().toISOString()} ${msg || ''} ${detail}`.trim().slice(0, 180);
@@ -118,8 +126,13 @@ export function getWhatsAppDiagnostics() {
   return {
     wsOpen: Boolean(activeSocket?.ws?.isOpen),
     lastOpenAt,
+    rawMessageCount,
+    lastRawMessageAt,
+    lastRawMessageInfo,
+    lastIbEvent,
     lastUpsertAt,
     lastEvent: lastEventSummary,
+    lastBaileysWarn,
     lastBaileysError,
   };
 }
@@ -1275,6 +1288,24 @@ export async function startWhatsApp() {
   });
 
   activeSocket = sock;
+  rawMessageCount = 0;
+
+  // Telemetría cruda del WebSocket (sin texto privado) para saber si WhatsApp está entregando frames CB:message
+  sock.ws?.on?.('CB:message', (node) => {
+    if (sock !== activeSocket) return;
+    rawMessageCount += 1;
+    lastRawMessageAt = new Date().toISOString();
+    const from = node?.attrs?.from || '';
+    const offline = Boolean(node?.attrs?.offline);
+    const type = node?.attrs?.type || 'msg';
+    lastRawMessageInfo = `from=${maskJid(from)} type=${type} offline=${offline}`;
+  });
+
+  sock.ws?.on?.('CB:ib', (node) => {
+    if (sock !== activeSocket) return;
+    const childTag = Array.isArray(node?.content) && node.content[0]?.tag ? node.content[0].tag : 'ib';
+    lastIbEvent = `${new Date().toISOString()} ${childTag}`;
+  });
 
   const pairingNumber = (process.env.WHATSAPP_PAIRING_NUMBER || '').replace(/\D/g, '');
   let pairingCodeRequested = false;
