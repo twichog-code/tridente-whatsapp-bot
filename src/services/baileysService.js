@@ -44,6 +44,7 @@ const MAX_GROUPS_TRACKED = 100;
 
 let activeSocket = null;
 let reconnectTimer = null;
+let offlineDrainTimer = null;
 let reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
 let isShuttingDown = false;
 let connectionStatus = 'disconnected';
@@ -60,6 +61,7 @@ let lastRawMessageInfo = null;
 let recentIbEvents = [];
 let activeIqStatus = null;
 let receivedPendingNotifications = null;
+let offlineBatchesRequested = 0;
 
 const sentByBotIds = new Set();
 const recentBotReplies = new Map();
@@ -139,6 +141,7 @@ export function getWhatsAppDiagnostics() {
     lastOpenAt,
     activeIqStatus,
     receivedPendingNotifications,
+    offlineBatchesRequested,
     rawMessageCount,
     lastRawMessageAt,
     lastRawMessageInfo,
@@ -605,9 +608,10 @@ function maskPhone(phone) {
 function maskJid(jid) {
   if (!jid || typeof jid !== 'string') return 'desconocido';
   const [userPart, domain] = jid.split('@');
-  if (!domain) return maskPhone(userPart);
-  if (domain === 'g.us') return `grupo:***${userPart.slice(-4)}`;
-  return `${maskPhone(userPart)}@${domain}`;
+  const baseUser = userPart.split(':')[0];
+  if (!domain) return maskPhone(baseUser);
+  if (domain === 'g.us') return `grupo:***${baseUser.slice(-4)}`;
+  return `${maskPhone(baseUser)}@${domain}`;
 }
 
 function registerBotReplySignature(remoteJid, text) {
@@ -1225,10 +1229,57 @@ async function handleIncomingMessage(sock, msg) {
   });
 }
 
+function stopOfflineBatchDrain() {
+  if (offlineDrainTimer) {
+    clearInterval(offlineDrainTimer);
+    offlineDrainTimer = null;
+  }
+}
+
+/**
+ * Parche crítico para el bug de Baileys v7 (`socket.js:805`):
+ * Baileys solo solicita UN lote `<ib><offline_batch count="100"/></ib>` al recibir `offline_preview`.
+ * Si la cuenta acumuló más de 100 stanzas (mensajes + recibos + notificaciones), WhatsApp se queda esperando
+ * más lotes para siempre (`receivedPendingNotifications: false`) y retiene TODOS los mensajes en vivo.
+ * Este drenador pide lotes adicionales cada 2.5s hasta que WhatsApp envía `<ib><offline/>`.
+ */
+function startOfflineBatchDrain(sock) {
+  if (offlineDrainTimer || sock !== activeSocket) return;
+  let attempts = 0;
+  const MAX_EXTRA_BATCHES = 40;
+
+  offlineDrainTimer = setInterval(() => {
+    if (
+      sock !== activeSocket ||
+      receivedPendingNotifications === true ||
+      !sock.ws?.isOpen ||
+      attempts >= MAX_EXTRA_BATCHES
+    ) {
+      stopOfflineBatchDrain();
+      return;
+    }
+
+    attempts += 1;
+    offlineBatchesRequested += 1;
+    console.log(`[WhatsApp] Drenando cola offline (lote extra #${attempts})...`);
+    sock
+      .sendNode({
+        tag: 'ib',
+        attrs: {},
+        content: [{ tag: 'offline_batch', attrs: { count: '100' } }],
+      })
+      .catch((err) => {
+        console.warn('[WhatsApp] Error solicitando lote offline:', err?.message || err);
+      });
+  }, 2500);
+  offlineDrainTimer.unref?.();
+}
+
 /**
  * Limpia listeners y cierra el socket anterior antes de abrir uno nuevo (evita respuestas duplicadas al reconectar).
  */
 function disposeActiveSocket() {
+  stopOfflineBatchDrain();
   if (!activeSocket) return;
   try {
     activeSocket.ev?.removeAllListeners?.('creds.update');
@@ -1303,8 +1354,10 @@ export async function startWhatsApp() {
   rawMessageCount = 0;
   activeIqStatus = null;
   recentIbEvents = [];
+  offlineBatchesRequested = 0;
+  receivedPendingNotifications = false;
 
-  // Telemetría cruda del WebSocket (sin texto privado) para saber si WhatsApp está entregando frames CB:message
+  // Telemetría cruda del WebSocket (sin texto privado) + drenado completo de cola offline (>100 stanzas)
   sock.ws?.on?.('CB:message', (node) => {
     if (sock !== activeSocket) return;
     rawMessageCount += 1;
@@ -1319,6 +1372,15 @@ export async function startWhatsApp() {
     if (sock !== activeSocket) return;
     const childTag = Array.isArray(node?.content) && node.content[0]?.tag ? node.content[0].tag : 'ib';
     recentIbEvents = [...recentIbEvents.slice(-4), `${new Date().toISOString()} ${childTag}`];
+
+    if (childTag === 'offline_preview') {
+      offlineBatchesRequested += 1; // El 1er lote lo pide Baileys; el drenador pide los siguientes si >100
+      startOfflineBatchDrain(sock);
+    } else if (childTag === 'offline') {
+      receivedPendingNotifications = true;
+      stopOfflineBatchDrain();
+      console.log('[WhatsApp] Cola offline drenada completamente; recibiendo mensajes en tiempo real.');
+    }
   });
 
   const pairingNumber = (process.env.WHATSAPP_PAIRING_NUMBER || '').replace(/\D/g, '');
@@ -1336,6 +1398,9 @@ export async function startWhatsApp() {
     const { connection, lastDisconnect, qr } = update;
     if (typeof update.receivedPendingNotifications === 'boolean') {
       receivedPendingNotifications = update.receivedPendingNotifications;
+      if (receivedPendingNotifications) {
+        stopOfflineBatchDrain();
+      }
     }
 
     if (qr) {
