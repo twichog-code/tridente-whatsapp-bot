@@ -127,7 +127,7 @@ export function buildSongSearchQuery(prompt) {
   const cleaned = trimmed
     .replace(/[¿?¡!"]/g, ' ')
     .replace(
-      /(?<![\p{L}\p{N}])(por\s+favor|canta|cántame|cantame|cántate|cantate|busca|buscar|dime|pásame|pasame|dame|la\s+letra\s+real|la\s+letra\s+completa|la\s+letra|letra\s+de|letra|letras|el\s+coro\s+de|coro\s+de|una\s+estrofa\s+de|estrofa\s+de|la\s+canción|la\s+cancion|una\s+canción|una\s+cancion|canción|cancion|un\s+tema|el\s+tema|tema|algo|completa|entera|real|original|en\s+internet|en\s+google)(?![\p{L}\p{N}])/giu,
+      /(?<![\p{L}\p{N}])(por\s+favor|canta|cántame|cantame|cántate|cantate|busca|buscar|dime|pásame|pasame|dame|solo\s+la\s+parte\s+de|la\s+parte\s+de|parte\s+de|el\s+verso\s+de|verso\s+de|donde\s+canta|cuando\s+canta|el\s+pedazo\s+de|pedazo\s+de|fragmento\s+de|la\s+letra\s+real|la\s+letra\s+completa|la\s+letra|letra\s+de|letra|letras|el\s+coro\s+de|coro\s+de|una\s+estrofa\s+de|estrofa\s+de|la\s+canción|la\s+cancion|una\s+canción|una\s+cancion|canción|cancion|un\s+tema|el\s+tema|tema|algo|completa|entera|real|original|en\s+internet|en\s+google)(?![\p{L}\p{N}])/giu,
       ' '
     )
     .replace(/^\s*(de|del|la|el|un|una)\s+/iu, '')
@@ -143,9 +143,30 @@ export function buildSongSearchQuery(prompt) {
   return { query: cleaned, isGeneric: false };
 }
 
+async function queryLrclibBestMatch(q) {
+  const url = `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`;
+  const res = await fetch(url, {
+    headers: { 'User-Agent': WIKI_USER_AGENT },
+    signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
+  });
+  if (!res.ok) return null;
+
+  const items = await res.json();
+  if (!Array.isArray(items) || items.length === 0) return null;
+
+  return (
+    items.find(
+      (item) =>
+        !item.instrumental &&
+        typeof item.plainLyrics === 'string' &&
+        item.plainLyrics.trim().length > 40
+    ) || null
+  );
+}
+
 /**
- * Busca la letra REAL verificada de una canción en LRCLIB (base abierta gratuita)
- * y usa Tavily como respaldo si LRCLIB no la tiene.
+ * Busca la letra REAL verificada de una canción en LRCLIB (base abierta gratuita, hasta 6000 chars
+ * para cubrir versos de todos los artistas en colaboraciones/remixes) y usa Tavily como respaldo.
  * @param {string} prompt
  * @returns {Promise<string>}
  */
@@ -154,35 +175,24 @@ async function fetchRealSongLyrics(prompt) {
 
   // Prioridad 1: LRCLIB (base de datos pública de letras reales completas)
   try {
-    const url = `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`;
-    const res = await fetch(url, {
-      headers: { 'User-Agent': WIKI_USER_AGENT },
-      signal: AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-    });
+    let best = await queryLrclibBestMatch(query);
 
-    if (res.ok) {
-      const items = await res.json();
-      if (Array.isArray(items) && items.length > 0) {
-        // Elegir el primer resultado que tenga letra plana no instrumental
-        const best = items.find(
-          (item) =>
-            !item.instrumental &&
-            typeof item.plainLyrics === 'string' &&
-            item.plainLyrics.trim().length > 40
-        );
+    // Si la consulta incluía varios artistas o "ft/de" y no hubo match exacto, reintentar con el título principal
+    if (!best && query.split(/\s+/).length >= 3) {
+      const shorter = query.split(/\s+/).slice(0, 3).join(' ');
+      best = await queryLrclibBestMatch(shorter);
+    }
 
-        if (best) {
-          const title = best.trackName || query;
-          const artist = best.artistName || 'Artista desconocido';
-          const lyrics = best.plainLyrics.trim().slice(0, 2200);
-          return (
-            `[LETRA REAL ENCONTRADA EN LA WEB (LRCLIB) — Canción: "${title}" de ${artist}` +
-            `${isGeneric ? ' (elegida porque el usuario pidió cantar una canción sin especificar cuál)' : ''}]\n` +
-            `${lyrics}\n` +
-            '[FIN DE LETRA REAL]'
-          );
-        }
-      }
+    if (best) {
+      const title = best.trackName || query;
+      const artist = best.artistName || 'Artista desconocido';
+      const lyrics = best.plainLyrics.trim().slice(0, 6000);
+      return (
+        `[LETRA REAL ENCONTRADA EN LA WEB (LRCLIB) — Canción: "${title}" de ${artist}` +
+        `${isGeneric ? ' (elegida porque el usuario pidió cantar una canción sin especificar cuál)' : ''}]\n` +
+        `${lyrics}\n` +
+        '[FIN DE LETRA REAL]'
+      );
     }
   } catch (err) {
     console.warn(`[WebSearch] Error consultando LRCLIB (${err.message}); probando respaldo web.`);

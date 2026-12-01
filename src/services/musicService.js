@@ -158,21 +158,36 @@ async function searchDeezerPreview(query) {
  * } | null>}
  */
 export async function searchAndDownloadMusicPreview(rawQuery) {
-  const query = String(rawQuery || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  let query = String(rawQuery || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   if (!query) return null;
 
-  try {
-    const itunes = await searchItunesPreview(query);
-    if (itunes) return itunes;
-  } catch (err) {
-    console.warn(`[Music] Error consultando iTunes (${err.message}); probando Deezer.`);
+  // Permite elegir proveedor para probar otro recorte de 30s: ej. `!musica deezer Despacito`
+  let preferDeezer = false;
+  if (/^deezer\s+/i.test(query)) {
+    preferDeezer = true;
+    query = query.replace(/^deezer\s+/i, '').trim();
+  } else if (/^(itunes|apple)\s+/i.test(query)) {
+    query = query.replace(/^(itunes|apple)\s+/i, '').trim();
   }
+  if (!query) return null;
 
-  try {
-    const deezer = await searchDeezerPreview(query);
-    if (deezer) return deezer;
-  } catch (err) {
-    console.warn(`[Music] Error consultando Deezer (${err.message}).`);
+  const providers = preferDeezer
+    ? [
+        { name: 'Deezer', fn: searchDeezerPreview },
+        { name: 'iTunes', fn: searchItunesPreview },
+      ]
+    : [
+        { name: 'iTunes', fn: searchItunesPreview },
+        { name: 'Deezer', fn: searchDeezerPreview },
+      ];
+
+  for (const provider of providers) {
+    try {
+      const track = await provider.fn(query);
+      if (track) return track;
+    } catch (err) {
+      console.warn(`[Music] Error consultando ${provider.name} (${err.message}).`);
+    }
   }
 
   return null;
