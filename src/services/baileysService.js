@@ -858,17 +858,17 @@ async function sendBotImage(sock, remoteJid, imageBuffer, caption = '', quotedMs
 }
 
 /**
- * Envía un audio musical (preview oficial de 30s) como archivo reproducible en WhatsApp.
+ * Envía un audio musical (preview oficial de 30s) como archivo MP3 reproducible en WhatsApp.
  */
-async function sendBotAudio(sock, remoteJid, audioBuffer, { mimeType, fileName }, quotedMsg = undefined) {
+async function sendBotAudio(sock, remoteJid, audioBuffer, { mimeType, seconds }, quotedMsg = undefined) {
   const options = quotedMsg ? { quoted: quotedMsg } : undefined;
   const sent = await sock.sendMessage(
     remoteJid,
     {
       audio: audioBuffer,
       mimetype: mimeType || 'audio/mpeg',
-      fileName: fileName || 'musica.mp3',
       ptt: false,
+      ...(seconds ? { seconds } : {}),
     },
     options
   );
@@ -877,16 +877,23 @@ async function sendBotAudio(sock, remoteJid, audioBuffer, { mimeType, fileName }
 }
 
 /**
- * Envía una nota de voz hablada (`ptt: true`) generada por Tridente.
+ * Envía una nota de voz hablada nativa (`ptt: true`, OGG/Opus + duración + waveform) generada por Tridente.
  */
-async function sendBotVoiceNote(sock, remoteJid, audioBuffer, mimeType = 'audio/mpeg', quotedMsg = undefined) {
+async function sendBotVoiceNote(
+  sock,
+  remoteJid,
+  { buffer, mimeType, seconds, waveform },
+  quotedMsg = undefined
+) {
   const options = quotedMsg ? { quoted: quotedMsg } : undefined;
   const sent = await sock.sendMessage(
     remoteJid,
     {
-      audio: audioBuffer,
-      mimetype: mimeType,
+      audio: buffer,
+      mimetype: mimeType || 'audio/ogg; codecs=opus',
       ptt: true,
+      ...(seconds ? { seconds } : {}),
+      ...(waveform ? { waveform } : {}),
     },
     options
   );
@@ -988,9 +995,9 @@ async function handleVoiceCommand(
   }
 
   try {
-    const { buffer, mimeType } = await generateVoiceNote(textToSpeak);
-    await sendBotVoiceNote(sock, remoteJid, buffer, mimeType, quotedTarget);
-    console.log(`[WhatsApp] Nota de voz enviada a ${maskJid(remoteJid)}.`);
+    const voiceNote = await generateVoiceNote(textToSpeak);
+    await sendBotVoiceNote(sock, remoteJid, voiceNote, quotedTarget);
+    console.log(`[WhatsApp] Nota de voz enviada a ${maskJid(remoteJid)} (${voiceNote.seconds}s).`);
   } catch (err) {
     console.warn(`[Voice] Fallback a texto en ${maskJid(remoteJid)}: ${err?.message || err}`);
     await sendBotReply(sock, remoteJid, textToSpeak, quotedTarget);
@@ -1096,7 +1103,7 @@ async function handleMusicCommand(sock, { remoteJid, query, quotedTarget }) {
     sock,
     remoteJid,
     track.buffer,
-    { mimeType: track.mimeType, fileName: track.fileName },
+    { mimeType: track.mimeType, seconds: track.seconds },
     quotedTarget
   );
   console.log(`[WhatsApp] Preview musical "${track.title}" (${track.source}) enviado a ${maskJid(remoteJid)}.`);

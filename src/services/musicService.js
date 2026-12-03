@@ -1,3 +1,5 @@
+import { transcodeToWhatsAppMusicMp3 } from './audioTranscodeService.js';
+
 const SEARCH_TIMEOUT_MS = 8000;
 const DOWNLOAD_TIMEOUT_MS = 12_000;
 const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
@@ -184,7 +186,22 @@ export async function searchAndDownloadMusicPreview(rawQuery) {
   for (const provider of providers) {
     try {
       const track = await provider.fn(query);
-      if (track) return track;
+      if (track) {
+        try {
+          const ext = track.mimeType === 'audio/mp4' ? 'm4a' : 'mp3';
+          const normalized = await transcodeToWhatsAppMusicMp3(track.buffer, ext);
+          return {
+            ...track,
+            buffer: normalized.buffer,
+            mimeType: normalized.mimeType,
+            seconds: normalized.seconds,
+            fileName: buildSafeFileName(track.title, track.artist, 'mp3'),
+          };
+        } catch (transcodeErr) {
+          console.warn(`[Music] No se pudo normalizar MP3 (${transcodeErr.message}); enviando original.`);
+          return { ...track, seconds: 30 };
+        }
+      }
     } catch (err) {
       console.warn(`[Music] Error consultando ${provider.name} (${err.message}).`);
     }

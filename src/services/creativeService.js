@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import QRCode from 'qrcode';
 import sharp from 'sharp';
+import { transcodeToWhatsAppVoiceNote } from './audioTranscodeService.js';
 
 const TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
 const GEMINI_IMAGE_MODELS = ['gemini-3.1-flash-lite-image', 'gemini-3.1-flash-image'];
@@ -95,16 +96,23 @@ export async function generateVoiceNote(rawText) {
         throw new Error(`El modelo ${model} no devolvió datos de audio.`);
       }
 
-      const buffer = Buffer.from(audio.data, 'base64');
-      if (buffer.length < 1024) {
+      const mp3Buffer = Buffer.from(audio.data, 'base64');
+      if (mp3Buffer.length < 1024) {
         throw new Error(`Audio vacío devuelto por ${model}.`);
       }
 
+      // WhatsApp exige OGG/Opus (audio/ogg; codecs=opus) + duración + waveform para reproducir notas de voz (ptt: true)
+      const pttAudio = await transcodeToWhatsAppVoiceNote(mp3Buffer, 'mp3');
+
       modelCooldownUntil.delete(model);
-      console.log(`[Voice] Nota de voz generada con ${model} (${(buffer.length / 1024).toFixed(1)} KB).`);
+      console.log(
+        `[Voice] Nota de voz OGG/Opus generada con ${model} (${(pttAudio.buffer.length / 1024).toFixed(1)} KB, ${pttAudio.seconds}s).`
+      );
       return {
-        buffer,
-        mimeType: 'audio/mpeg',
+        buffer: pttAudio.buffer,
+        mimeType: pttAudio.mimeType,
+        seconds: pttAudio.seconds,
+        waveform: pttAudio.waveform,
         model,
       };
     } catch (err) {
