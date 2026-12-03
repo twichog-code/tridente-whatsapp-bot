@@ -15,6 +15,11 @@ import {
   prepareDocumentForGemini,
 } from './documentService.js';
 import {
+  generateImageFromPrompt,
+  generateQrCodePng,
+  generateVoiceNote,
+} from './creativeService.js';
+import {
   clearConversationHistory,
   generateReply,
 } from './geminiService.js';
@@ -33,6 +38,9 @@ const MAX_RECONNECT_DELAY_MS = 30_000;
 const COMMAND_PREFIX = '!';
 const STICKER_CMD_REGEX = /^(sticker|s)(?:\s+([\s\S]+))?$/i;
 const MUSIC_CMD_REGEX = /^(m[uú]sica|canci[oó]n|mp3|song)(?:\s+([\s\S]+))?$/i;
+const VOICE_CMD_REGEX = /^(voz|lee|habla)(?:\s+([\s\S]+))?$/i;
+const IMAGINE_CMD_REGEX = /^(imagina|dibuja|genera)(?:\s+([\s\S]+))?$/i;
+const QR_CMD_REGEX = /^qr(?:\s+([\s\S]+))?$/i;
 const HELP_CMD_REGEX = /^(ayuda|help|menu|menú|comandos)$/i;
 const TO_PHOTO_CMD_REGEX = /^(foto|img|imagen)$/i;
 const MIN_USER_INTERVAL_MS = 3000;
@@ -590,6 +598,55 @@ export function parseMusicCommand(prompt) {
 }
 
 /**
+ * Analiza si un prompt es un comando de nota de voz (`!voz <pregunta>`, `!voz lee: <texto>`, `!lee <texto>`).
+ */
+export function parseVoiceCommand(prompt) {
+  const match = String(prompt || '').trim().match(VOICE_CMD_REGEX);
+  if (!match) return { isVoice: false, literal: false, text: '' };
+
+  const cmd = match[1].toLowerCase();
+  let text = (match[2] || '').trim();
+  let literal = cmd === 'lee';
+
+  const literalPrefix = text.match(/^(lee|di|repite)\s*:\s*([\s\S]+)$/i);
+  if (literalPrefix) {
+    literal = true;
+    text = literalPrefix[2].trim();
+  }
+
+  return { isVoice: true, literal, text };
+}
+
+/**
+ * Analiza si un prompt es un comando para generar imágenes (`!imagina <idea>`, `!imagina sticker <idea>`).
+ */
+export function parseImagineCommand(prompt) {
+  const match = String(prompt || '').trim().match(IMAGINE_CMD_REGEX);
+  if (!match) return { isImagine: false, asSticker: false, prompt: '' };
+
+  let text = (match[2] || '').trim();
+  let asSticker = false;
+  if (/^sticker\s+/i.test(text)) {
+    asSticker = true;
+    text = text.replace(/^sticker\s+/i, '').trim();
+  }
+
+  return { isImagine: true, asSticker, prompt: text };
+}
+
+/**
+ * Analiza si un prompt es un comando de código QR (`!qr <texto o enlace>`, `!qr wifi Red | Clave`).
+ */
+export function parseQrCommand(prompt) {
+  const match = String(prompt || '').trim().match(QR_CMD_REGEX);
+  if (!match) return { isQr: false, content: '' };
+  return {
+    isQr: true,
+    content: (match[1] || '').trim(),
+  };
+}
+
+/**
  * Enmascara un número de teléfono para no exponerlo en los logs (ej. 584127828100 -> ********8100).
  * @param {string} phone
  * @returns {string}
@@ -820,6 +877,24 @@ async function sendBotAudio(sock, remoteJid, audioBuffer, { mimeType, fileName }
 }
 
 /**
+ * Envía una nota de voz hablada (`ptt: true`) generada por Tridente.
+ */
+async function sendBotVoiceNote(sock, remoteJid, audioBuffer, mimeType = 'audio/mpeg', quotedMsg = undefined) {
+  const options = quotedMsg ? { quoted: quotedMsg } : undefined;
+  const sent = await sock.sendMessage(
+    remoteJid,
+    {
+      audio: audioBuffer,
+      mimetype: mimeType,
+      ptt: true,
+    },
+    options
+  );
+  trackSentMessage(sent);
+  return sent;
+}
+
+/**
  * Envía un sticker WebP y registra su ID para evitar bucles.
  */
 async function sendBotSticker(sock, remoteJid, webpBuffer, quotedMsg = undefined) {
@@ -868,14 +943,118 @@ const HELP_MESSAGE = [
   'Actívame siempre empezando con `!`:',
   '',
   '• `!pregunta` — Chat inteligente, lógica y búsqueda en vivo (BCV, noticias, finanzas globales).',
-  '• `!musica <canción>` (o `!musica deezer <canción>`) — Envía el audio oficial de 30s (iTunes o recorte alternativo en Deezer MP3) + enlace completo.',
-  '• `!canta <canción>` (o `!canta <canción> la parte de <artista>`) — Busca la letra real completa y canta el coro o el verso del cantante que pidas.',
+  '• `!voz <pregunta>` — Responde con una *nota de voz hablada* (usa `!lee <texto>` para leer un texto literal).',
+  '• `!imagina <idea>` — Genera una *imagen con IA* (usa `!imagina sticker <idea>` para mandarla directo como sticker).',
+  '• `!qr <texto o link>` — Crea un *código QR* en PNG (para Wi-Fi usa `!qr wifi Red | Clave`).',
+  '• `!musica <canción>` (o `!musica deezer <canción>`) — Envía el audio oficial de 30s + enlace completo.',
+  '• `!canta <canción>` (o `!canta <canción> la parte de <artista>`) — Busca la letra real completa y canta el coro o verso pedido.',
   '• `!sticker` o `!s` — Sobre una *foto* crea sticker; con `!sticker arriba | abajo` hace sticker meme; con `!sticker texto 😂` hace sticker con emojis HD.',
   '• `!foto` o `!img` — Respondiendo a un *sticker*, lo convierte a imagen PNG.',
   '• *Multimedia y archivos:* envía o cita *fotos, stickers, videos, notas de video, notas de voz/audios, PDF, Word (.docx), Excel (.xlsx) o PowerPoint (.pptx)* con `!tu pregunta`.',
   '• `!reset` — Borra la memoria de este chat.',
   '• `!ayuda` — Muestra este menú.',
 ].join('\n');
+
+/**
+ * Procesa `!voz <pregunta>` (responde como Tridente en nota de voz real `ptt: true`)
+ * o `!lee <texto>` / `!voz lee: <texto>` (lee el texto literal).
+ */
+async function handleVoiceCommand(
+  sock,
+  { remoteJid, chatId, voiceCmd, isGroup, senderName, quotedContext, quotedTarget }
+) {
+  if (!voiceCmd.text) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Para que te responda por nota de voz escribe `!voz <tu pregunta>` (o `!lee <texto>` si quieres que lea una frase exacta).',
+      quotedTarget
+    );
+    return;
+  }
+
+  await sock.sendPresenceUpdate('recording', remoteJid).catch(() => {});
+
+  let textToSpeak = voiceCmd.text;
+  if (!voiceCmd.literal) {
+    const spokenPrompt =
+      `${voiceCmd.text}\n` +
+      '[Instrucción de formato para nota de voz: responde natural como si estuvieras grabando una nota de voz de WhatsApp de 10 a 25 segundos (máximo 3-4 frases claras, sin asteriscos, sin viñetas ni enlaces).]' ;
+    textToSpeak = await generateReply(chatId, spokenPrompt, {
+      isGroup,
+      senderName,
+      quotedContext,
+    });
+  }
+
+  try {
+    const { buffer, mimeType } = await generateVoiceNote(textToSpeak);
+    await sendBotVoiceNote(sock, remoteJid, buffer, mimeType, quotedTarget);
+    console.log(`[WhatsApp] Nota de voz enviada a ${maskJid(remoteJid)}.`);
+  } catch (err) {
+    console.warn(`[Voice] Fallback a texto en ${maskJid(remoteJid)}: ${err?.message || err}`);
+    await sendBotReply(sock, remoteJid, textToSpeak, quotedTarget);
+  }
+}
+
+/**
+ * Procesa `!imagina <idea>` (o `!imagina sticker <idea>`) generando una imagen con IA.
+ */
+async function handleImagineCommand(sock, { remoteJid, imagineCmd, quotedTarget }) {
+  if (!imagineCmd.prompt) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Escribe lo que quieres que dibuje después del comando, pana.\nEjemplos:\n• `!imagina un perro con gorra de Venezuela comiendo arepa`\n• `!imagina sticker un gato astronauta`',
+      quotedTarget
+    );
+    return;
+  }
+
+  await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+
+  let result;
+  try {
+    result = await generateImageFromPrompt(imagineCmd.prompt);
+  } catch (err) {
+    if (err?.isUserFriendly) {
+      await sendBotReply(sock, remoteJid, err.message, quotedTarget);
+      return;
+    }
+    throw err;
+  }
+
+  if (imagineCmd.asSticker) {
+    const webpBuffer = await createStickerFromImage(result.buffer);
+    await sendBotSticker(sock, remoteJid, webpBuffer, quotedTarget);
+    console.log(`[WhatsApp] Sticker generado por IA (${result.provider}) enviado a ${maskJid(remoteJid)}.`);
+    return;
+  }
+
+  const caption = `🎨 *${imagineCmd.prompt.slice(0, 120)}*`;
+  await sendBotImage(sock, remoteJid, result.buffer, caption, quotedTarget);
+  console.log(`[WhatsApp] Imagen generada por IA (${result.provider}) enviada a ${maskJid(remoteJid)}.`);
+}
+
+/**
+ * Procesa `!qr <texto o enlace>` (o `!qr wifi Nombre | Clave`) enviando un QR PNG limpio.
+ */
+async function handleQrCommand(sock, { remoteJid, qrCmd, quotedTarget }) {
+  if (!qrCmd.content) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Escribe el enlace o texto después de `!qr`.\nEjemplos:\n• `!qr https://instagram.com/tu_cuenta`\n• `!qr wifi MiCasa | Clave123`',
+      quotedTarget
+    );
+    return;
+  }
+
+  const { buffer, label, isWifi } = await generateQrCodePng(qrCmd.content);
+  const caption = isWifi ? `📶 QR de *${label}* (escanéalo para conectarte)` : `🔳 QR: ${label}`;
+  await sendBotImage(sock, remoteJid, buffer, caption, quotedTarget);
+  console.log(`[WhatsApp] QR generado (${isWifi ? 'wifi' : 'texto'}) enviado a ${maskJid(remoteJid)}.`);
+}
 
 /**
  * Procesa el comando `!musica` / `!mp3` / `!cancion`: busca el preview oficial de 30s (iTunes -> Deezer)
@@ -1101,6 +1280,9 @@ async function handleIncomingMessage(sock, msg) {
   const docSource = extractDocumentSource(msg);
   const stickerCmd = parseStickerCommand(prompt);
   const musicCmd = parseMusicCommand(prompt);
+  const voiceCmd = parseVoiceCommand(prompt);
+  const imagineCmd = parseImagineCommand(prompt);
+  const qrCmd = parseQrCommand(prompt);
   const isHelpCmd = HELP_CMD_REGEX.test(prompt);
   const isToPhotoCmd = TO_PHOTO_CMD_REGEX.test(prompt);
 
@@ -1153,6 +1335,38 @@ async function handleIncomingMessage(sock, msg) {
         await handleMusicCommand(sock, {
           remoteJid,
           query: musicCmd.query,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (qrCmd.isQr) {
+        await handleQrCommand(sock, {
+          remoteJid,
+          qrCmd,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (imagineCmd.isImagine) {
+        await handleImagineCommand(sock, {
+          remoteJid,
+          imagineCmd,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (voiceCmd.isVoice) {
+        const quotedCtx = !docSource ? extractQuotedTextContext(msg) : '';
+        await handleVoiceCommand(sock, {
+          remoteJid,
+          chatId,
+          voiceCmd,
+          isGroup,
+          senderName,
+          quotedContext: quotedCtx,
           quotedTarget,
         });
         return;

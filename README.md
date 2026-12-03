@@ -79,6 +79,15 @@ ALTER TABLE whatsapp_auth ENABLE ROW LEVEL SECURITY;
 - **Visión en alta resolución de fotos, stickers, videos, notas de video, audios/notas de voz y archivos (PDF, Word `.docx`, Excel `.xlsx`, PowerPoint `.pptx` y texto)**:
   - Envía la foto, video (hasta 18 MB) o archivo directamente con un comentario que empiece con `!`, **o**
   - Responde (citando) a una foto, sticker, video, nota de video circular, nota de voz/audio o archivo ya enviado en el chat escribiendo `!transcribe este audio` / `!analiza esto`.
+- **Notas de voz habladas (`!voz` / `!lee`)**:
+  - `!voz <pregunta o tema>`: Tridente responde directamente con una **nota de voz hablada** (`ptt: true`) usando Gemini 3.8 TTS.
+  - `!lee <texto>` (o `!voz lee: <texto>`): lee literalmente tu texto en una nota de voz.
+- **Generador de imágenes con IA (`!imagina` / `!dibuja`)**:
+  - `!imagina <descripción>`: genera una imagen al instante y la envía como foto.
+  - `!imagina sticker <descripción>`: genera la imagen y la manda directamente como **sticker 512×512**.
+- **Códigos QR instantáneos (`!qr`)**:
+  - `!qr <enlace o texto>`: crea un QR limpio en PNG (links, Pago Móvil, Instagram, etc.).
+  - `!qr wifi NombreRed | Clave`: genera un QR estándar de Wi-Fi para conectarse escaneando.
 - **Canciones con letras reales (`!canta <canción>`) y audio oficial (`!musica <canción>`):**
   - `!canta <canción>` busca la letra real verificada en internet (LRCLIB + Tavily) en lugar de inventar versos.
   - `!musica <canción>` (o `!mp3 <canción>`) envía al chat el preview oficial de 30 segundos (priorizando el coro vía iTunes/Apple Music con respaldo en Deezer MP3) más el enlace oficial.
