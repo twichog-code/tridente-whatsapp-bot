@@ -82,9 +82,10 @@ ALTER TABLE whatsapp_auth ENABLE ROW LEVEL SECURITY;
 - **Notas de voz habladas (`!voz` / `!lee`)**:
   - `!voz <pregunta o tema>`: Tridente responde directamente con una **nota de voz hablada** (`ptt: true`) usando Gemini 3.8 TTS.
   - `!lee <texto>` (o `!voz lee: <texto>`): lee literalmente tu texto en una nota de voz.
-- **Generador de imágenes con IA (`!imagina` / `!dibuja`)**:
-  - `!imagina <descripción>`: genera una imagen al instante y la envía como foto.
+- **Imágenes con IA y fotos reales de internet (`!imagina` / `!foto de ...`)**:
+  - `!imagina <descripción>` (o `!dibuja ...`, `!créame una imagen de ...`): genera una imagen con IA y la envía como foto.
   - `!imagina sticker <descripción>`: genera la imagen y la manda directamente como **sticker 512×512**.
+  - `!foto de <algo>` (o `!mándame una imagen de <algo>`, `!busca una foto de <algo>`): busca y envía una **foto real** de internet (Tavily / Wikimedia Commons, con respaldo automático a IA).
 - **Códigos QR instantáneos (`!qr`)**:
   - `!qr <enlace o texto>`: crea un QR limpio en PNG (links, Pago Móvil, Instagram, etc.).
   - `!qr wifi NombreRed | Clave`: genera un QR estándar de Wi-Fi para conectarse escaneando.

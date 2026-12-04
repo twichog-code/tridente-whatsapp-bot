@@ -18,6 +18,7 @@ import {
   generateImageFromPrompt,
   generateQrCodePng,
   generateVoiceNote,
+  searchWebImage,
 } from './creativeService.js';
 import {
   clearConversationHistory,
@@ -39,7 +40,13 @@ const COMMAND_PREFIX = '!';
 const STICKER_CMD_REGEX = /^(sticker|s)(?:\s+([\s\S]+))?$/i;
 const MUSIC_CMD_REGEX = /^(m[uú]sica|canci[oó]n|mp3|song)(?:\s+([\s\S]+))?$/i;
 const VOICE_CMD_REGEX = /^(voz|lee|habla)(?:\s+([\s\S]+))?$/i;
-const IMAGINE_CMD_REGEX = /^(imagina|dibuja|genera)(?:\s+([\s\S]+))?$/i;
+const IMAGINE_CMD_REGEX = /^(imagina|dibuja|dib[uú]jame|genera|gen[eé]rame)(?:\s+([\s\S]+))?$/i;
+const NATURAL_IMAGINE_REGEX =
+  /^(?:por\s+favor\s+)?(?:crea|cr[eé]ame|haz|hazme|dis[eñ]a|dis[eñ]ame|pinta|p[ií]ntame|genera|gen[eé]rame)\s+(?:un[ao]?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|logo|meme|arte)\s+(?:de|del|sobre|con)?\s*([\s\S]+)$/i;
+const EXPLICIT_IMAGE_SEARCH_REGEX = /^(?:buscar?foto|buscar?imagen|fotoweb|imgweb)(?:\s+([\s\S]+))?$/i;
+const DIRECT_PHOTO_OF_REGEX = /^(?:foto|imagen|img)\s+(?:de|del)\s+([\s\S]+)$/i;
+const NATURAL_IMAGE_SEARCH_REGEX =
+  /^(?:por\s+favor\s+)?(?:m[aá]ndame|manda|env[ií]ame|env[ií]a|dame|b[uú]scame|busca|mu[eé]strame|muestra|p[aá]same|pasa|quiero|tr[aá]eme)\s+(?:un[ao]?\s+)?(?:foto|imagen|fotograf[ií]a|pic)\s+(?:de|del|sobre)\s+([\s\S]+)$/i;
 const QR_CMD_REGEX = /^qr(?:\s+([\s\S]+))?$/i;
 const HELP_CMD_REGEX = /^(ayuda|help|menu|menú|comandos)$/i;
 const TO_PHOTO_CMD_REGEX = /^(foto|img|imagen)$/i;
@@ -618,20 +625,55 @@ export function parseVoiceCommand(prompt) {
 }
 
 /**
- * Analiza si un prompt es un comando para generar imágenes (`!imagina <idea>`, `!imagina sticker <idea>`).
+ * Analiza si un prompt pide generar una imagen con IA (`!imagina <idea>`, `!imagina sticker <idea>`,
+ * `!dibuja ...`, `!créame una imagen de ...`, `!hazme un logo de ...`).
  */
 export function parseImagineCommand(prompt) {
-  const match = String(prompt || '').trim().match(IMAGINE_CMD_REGEX);
-  if (!match) return { isImagine: false, asSticker: false, prompt: '' };
-
-  let text = (match[2] || '').trim();
-  let asSticker = false;
-  if (/^sticker\s+/i.test(text)) {
-    asSticker = true;
-    text = text.replace(/^sticker\s+/i, '').trim();
+  const clean = String(prompt || '').trim();
+  const direct = clean.match(IMAGINE_CMD_REGEX);
+  if (direct) {
+    let text = (direct[2] || '').trim();
+    let asSticker = false;
+    if (/^sticker\s+/i.test(text)) {
+      asSticker = true;
+      text = text.replace(/^sticker\s+/i, '').trim();
+    } else if (/^(?:un[ao]?\s+)?(?:imagen|foto|dibujo)\s+(?:de|del)\s+/i.test(text)) {
+      text = text.replace(/^(?:un[ao]?\s+)?(?:imagen|foto|dibujo)\s+(?:de|del)\s+/i, '').trim();
+    }
+    return { isImagine: true, asSticker, prompt: text };
   }
 
-  return { isImagine: true, asSticker, prompt: text };
+  const natural = clean.match(NATURAL_IMAGINE_REGEX);
+  if (natural) {
+    return { isImagine: true, asSticker: false, prompt: natural[1].trim() };
+  }
+
+  return { isImagine: false, asSticker: false, prompt: '' };
+}
+
+/**
+ * Analiza si un prompt pide buscar/enviar una foto real de internet (`!foto de Messi`,
+ * `!mándame una imagen de Caracas`, `!busca una foto de una arepa`, `!buscarfoto ...`).
+ */
+export function parseImageSearchCommand(prompt) {
+  const clean = String(prompt || '').trim();
+
+  const explicit = clean.match(EXPLICIT_IMAGE_SEARCH_REGEX);
+  if (explicit) {
+    return { isImageSearch: true, query: (explicit[1] || '').trim() };
+  }
+
+  const directOf = clean.match(DIRECT_PHOTO_OF_REGEX);
+  if (directOf) {
+    return { isImageSearch: true, query: directOf[1].trim() };
+  }
+
+  const natural = clean.match(NATURAL_IMAGE_SEARCH_REGEX);
+  if (natural) {
+    return { isImageSearch: true, query: natural[1].trim() };
+  }
+
+  return { isImageSearch: false, query: '' };
 }
 
 /**
@@ -951,7 +993,8 @@ const HELP_MESSAGE = [
   '',
   '• `!pregunta` — Chat inteligente, lógica y búsqueda en vivo (BCV, noticias, finanzas globales).',
   '• `!voz <pregunta>` — Responde con una *nota de voz hablada* (usa `!lee <texto>` para leer un texto literal).',
-  '• `!imagina <idea>` — Genera una *imagen con IA* (usa `!imagina sticker <idea>` para mandarla directo como sticker).',
+  '• `!imagina <idea>` — Genera una *imagen con IA* (o `!imagina sticker <idea>` directo en sticker).',
+  '• `!foto de <algo>` (o `!mándame una imagen de <algo>`) — Busca y envía una *foto real* de internet.',
   '• `!qr <texto o link>` — Crea un *código QR* en PNG (para Wi-Fi usa `!qr wifi Red | Clave`).',
   '• `!musica <canción>` (o `!musica deezer <canción>`) — Envía el audio oficial de 30s + enlace completo.',
   '• `!canta <canción>` (o `!canta <canción> la parte de <artista>`) — Busca la letra real completa y canta el coro o verso pedido.',
@@ -1041,6 +1084,40 @@ async function handleImagineCommand(sock, { remoteJid, imagineCmd, quotedTarget 
   const caption = `🎨 *${imagineCmd.prompt.slice(0, 120)}*`;
   await sendBotImage(sock, remoteJid, result.buffer, caption, quotedTarget);
   console.log(`[WhatsApp] Imagen generada por IA (${result.provider}) enviada a ${maskJid(remoteJid)}.`);
+}
+
+/**
+ * Procesa `!foto de <algo>` / `!mándame una imagen de <algo>` enviando una foto real de internet
+ * (o generada por IA si no existe foto real para esa escena).
+ */
+async function handleImageSearchCommand(sock, { remoteJid, imageSearchCmd, quotedTarget }) {
+  if (!imageSearchCmd.query) {
+    await sendBotReply(
+      sock,
+      remoteJid,
+      'Dime de qué quieres la foto, pana.\nEjemplos:\n• `!foto de Caracas`\n• `!mándame una imagen de Messi`\n• `!imagina un perro astronauta`',
+      quotedTarget
+    );
+    return;
+  }
+
+  await sock.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+
+  let result;
+  try {
+    result = await searchWebImage(imageSearchCmd.query);
+  } catch (err) {
+    if (err?.isUserFriendly) {
+      await sendBotReply(sock, remoteJid, err.message, quotedTarget);
+      return;
+    }
+    throw err;
+  }
+
+  const icon = result.isGenerated ? '🎨' : '📸';
+  const caption = `${icon} *${imageSearchCmd.query.slice(0, 120)}*`;
+  await sendBotImage(sock, remoteJid, result.buffer, caption, quotedTarget);
+  console.log(`[WhatsApp] Imagen (${result.provider}) enviada a ${maskJid(remoteJid)}.`);
 }
 
 /**
@@ -1289,6 +1366,7 @@ async function handleIncomingMessage(sock, msg) {
   const musicCmd = parseMusicCommand(prompt);
   const voiceCmd = parseVoiceCommand(prompt);
   const imagineCmd = parseImagineCommand(prompt);
+  const imageSearchCmd = parseImageSearchCommand(prompt);
   const qrCmd = parseQrCommand(prompt);
   const isHelpCmd = HELP_CMD_REGEX.test(prompt);
   const isToPhotoCmd = TO_PHOTO_CMD_REGEX.test(prompt);
@@ -1360,6 +1438,15 @@ async function handleIncomingMessage(sock, msg) {
         await handleImagineCommand(sock, {
           remoteJid,
           imagineCmd,
+          quotedTarget,
+        });
+        return;
+      }
+
+      if (imageSearchCmd.isImageSearch) {
+        await handleImageSearchCommand(sock, {
+          remoteJid,
+          imageSearchCmd,
           quotedTarget,
         });
         return;

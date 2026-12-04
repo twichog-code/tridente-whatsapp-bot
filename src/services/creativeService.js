@@ -281,6 +281,165 @@ export async function generateImageFromPrompt(rawPrompt) {
   return fluxResult;
 }
 
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 9000;
+const MAX_WEB_IMAGE_BYTES = 8 * 1024 * 1024;
+const BLOCKED_IMAGE_URL_REGEX = /(\.svg(\?|$)|\.gif(\?|$)|\/favicon|logo-small|sprite|1x1|pixel\.|doubleclick|googlesyndication)/i;
+
+/**
+ * Descarga una imagen desde una URL y la normaliza a JPEG limpio (>= 200x200) para WhatsApp.
+ * @param {string} url
+ * @returns {Promise<Buffer | null>}
+ */
+async function downloadAndValidateWebImage(url) {
+  if (!url || !/^https?:\/\//i.test(url) || BLOCKED_IMAGE_URL_REGEX.test(url)) {
+    return null;
+  }
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+        Accept: 'image/jpeg,image/png,image/webp,image/*,*/*;q=0.8',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+    });
+
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.startsWith('image/') && !ct.includes('octet-stream')) return null;
+    if (ct.includes('svg') || ct.includes('gif')) return null;
+
+    const raw = Buffer.from(await res.arrayBuffer());
+    if (raw.length < 4096 || raw.length > MAX_WEB_IMAGE_BYTES) return null;
+
+    const meta = await sharp(raw).metadata();
+    if (!meta.width || !meta.height || meta.width < 200 || meta.height < 200) {
+      return null;
+    }
+
+    // Normalizar a JPEG (máx 1280px) para compatibilidad total y carga rápida en WhatsApp
+    const jpegBuffer = await sharp(raw)
+      .rotate()
+      .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 88 })
+      .toBuffer();
+
+    return jpegBuffer;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Busca fotos reales en internet vía Tavily (`include_images: true`).
+ * @param {string} query
+ * @returns {Promise<Buffer | null>}
+ */
+async function searchImageWithTavily(query) {
+  const apiKey = process.env.TAVILY_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const res = await fetch('https://api.tavily.com/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      api_key: apiKey,
+      query,
+      search_depth: 'basic',
+      max_results: 5,
+      include_images: true,
+      include_answer: false,
+    }),
+    signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+  });
+
+  if (!res.ok) return null;
+  const data = await res.json();
+  const candidates = (Array.isArray(data?.images) ? data.images : [])
+    .map((item) => (typeof item === 'string' ? item : item?.url))
+    .filter(Boolean)
+    .slice(0, 6);
+
+  for (const imgUrl of candidates) {
+    const buf = await downloadAndValidateWebImage(imgUrl);
+    if (buf) return buf;
+  }
+
+  return null;
+}
+
+/**
+ * Respaldo gratuito en Wikimedia Commons para fotos reales de lugares, personas, animales, comida, etc.
+ * @param {string} query
+ * @returns {Promise<Buffer | null>}
+ */
+async function searchImageWithWikimedia(query) {
+  const url =
+    'https://commons.wikimedia.org/w/api.php' +
+    `?action=query&generator=search&gsrnamespace=6&gsrlimit=6&gsrsearch=${encodeURIComponent(query)}` +
+    '&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=1024&format=json';
+
+  const res = await fetch(url, {
+    headers: { 'User-Agent': USER_AGENT },
+    signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+  });
+
+  if (!res.ok) return null;
+  const data = await res.json();
+  const pages = Object.values(data?.query?.pages || {});
+
+  for (const page of pages) {
+    const info = page?.imageinfo?.[0];
+    const mime = (info?.mime || '').toLowerCase();
+    if (!info || (!mime.includes('jpeg') && !mime.includes('png'))) continue;
+    if ((info.width || 0) < 250 || (info.height || 0) < 250) continue;
+
+    const imgUrl = info.thumburl || info.url;
+    const buf = await downloadAndValidateWebImage(imgUrl);
+    if (buf) return buf;
+  }
+
+  return null;
+}
+
+/**
+ * Busca una foto real en internet (Tavily -> Wikimedia Commons) y, si no encuentra una escena real,
+ * genera la imagen automáticamente con IA.
+ * @param {string} rawQuery
+ * @returns {Promise<{ buffer: Buffer, mimeType: string, provider: string, isGenerated: boolean }>}
+ */
+export async function searchWebImage(rawQuery) {
+  const query = String(rawQuery || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  if (!query) {
+    throw new Error('Escribe qué foto o imagen quieres buscar, pana.');
+  }
+
+  try {
+    const tavilyBuf = await searchImageWithTavily(query);
+    if (tavilyBuf) {
+      console.log(`[ImageSearch] Foto real encontrada vía Tavily (${(tavilyBuf.length / 1024).toFixed(1)} KB).`);
+      return { buffer: tavilyBuf, mimeType: 'image/jpeg', provider: 'Web (Tavily)', isGenerated: false };
+    }
+  } catch (err) {
+    console.warn(`[ImageSearch] Falló Tavily (${err?.message || err}); probando Wikimedia.`);
+  }
+
+  try {
+    const wikiBuf = await searchImageWithWikimedia(query);
+    if (wikiBuf) {
+      console.log(`[ImageSearch] Foto real encontrada vía Wikimedia (${(wikiBuf.length / 1024).toFixed(1)} KB).`);
+      return { buffer: wikiBuf, mimeType: 'image/jpeg', provider: 'Wikimedia Commons', isGenerated: false };
+    }
+  } catch (err) {
+    console.warn(`[ImageSearch] Falló Wikimedia (${err?.message || err}); usando generación IA.`);
+  }
+
+  const aiResult = await generateImageFromPrompt(query);
+  return { ...aiResult, isGenerated: true };
+}
+
 /**
  * Escapa caracteres especiales para el estándar oficial de QR de redes Wi-Fi (`WIFI:T:WPA;S:...;P:...;;`).
  */
